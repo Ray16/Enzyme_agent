@@ -197,27 +197,69 @@ def write_input_index(jobs, directory):
         os.replace(temporary, path)
 
 
+_REUSABLE_ENTRY_CACHE: dict[str, dict] = {}
+
+
+def clear_reusable_index_cache() -> None:
+    """Clear the in-memory (path, mtime, size) sibling YAML reuse index cache."""
+    _REUSABLE_ENTRY_CACHE.clear()
+
+
 def build_reusable_index(run):
-    """Scan completed sibling runs once and index valid entries by physical_system_key."""
+    """Scan completed sibling runs once and index valid entries by physical_system_key.
+
+    Caches parsed (complete.json, input.yaml) entries by (path, mtime_ns, size)
+    so repeated watch cycles skip re-hashing and re-parsing unchanged sibling files.
+    """
     import yaml
     from campaign_catalog.lookup import physical_system_key
 
     index = defaultdict(list)
     parent = Path(run).parent
+    seen_paths: set[str] = set()
     for arm in COFOLD_ARM_NAMES:
         for path in parent.glob("*/" + arm + "/jobs/*/complete.json"):
             resolved = path.resolve()
+            resolved_key = str(resolved)
+            seen_paths.add(resolved_key)
             try:
-                saved = json.loads(path.read_text())
+                c_stat = resolved.stat()
+                c_sig = (c_stat.st_mtime_ns, c_stat.st_size)
+                cached = _REUSABLE_ENTRY_CACHE.get(resolved_key)
+                if cached is not None and cached["complete_sig"] == c_sig:
+                    input_path = Path(cached["input_yaml"])
+                    if input_path.is_file():
+                        i_stat = input_path.stat()
+                        if (i_stat.st_mtime_ns, i_stat.st_size) == cached["input_sig"]:
+                            index[cached["key"]].append((resolved, cached["saved"], cached["old"]))
+                            continue
+
+                saved = json.loads(resolved.read_text())
                 old = saved.get("reuse_source_job") or saved["job"]
                 old.setdefault("discovery_run_id", Path(saved.get("reuse_source") or path).parents[3].name)
                 input_path = Path(old["input_yaml"])
                 if not input_path.is_file() or file_hash(input_path) != old["input_sha256"]:
+                    _REUSABLE_ENTRY_CACHE.pop(resolved_key, None)
                     continue
+                i_stat = input_path.stat()
                 key = physical_system_key(yaml.safe_load(input_path.read_text()))
+                _REUSABLE_ENTRY_CACHE[resolved_key] = {
+                    "complete_sig": c_sig,
+                    "input_yaml": str(input_path),
+                    "input_sig": (i_stat.st_mtime_ns, i_stat.st_size),
+                    "key": key,
+                    "saved": saved,
+                    "old": old,
+                }
             except (OSError, ValueError, KeyError):
+                _REUSABLE_ENTRY_CACHE.pop(resolved_key, None)
                 continue
             index[key].append((resolved, saved, old))
+    # Prune deleted sibling paths under this parent directory
+    parent_prefix = str(parent.resolve()) + os.sep
+    for cached_key in list(_REUSABLE_ENTRY_CACHE):
+        if cached_key.startswith(parent_prefix) and cached_key not in seen_paths:
+            _REUSABLE_ENTRY_CACHE.pop(cached_key, None)
     return index
 
 

@@ -222,10 +222,6 @@ def main(argv=None):
                     _prepared_candidates(args.run),
                     args.out / "sequences",
                     args.msa_cache or args.run.parent / ".sequence_msa_cache",
-                )
-                deduplicate_handoff_orthologs(
-                    handoff,
-                    candidates=candidates,
                     identity_threshold=specification.get("ortholog_identity_threshold", 0.85),
                 )
                 atomic_write_json(args.out / "family_handoff.json", handoff)
