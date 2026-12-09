@@ -9,44 +9,42 @@ from ..structure import load_structure, min_distance
 def group_coordinates(path, selector):
     """Select one non-polymer component by chain and optional exact atom names.
 
+    Routes through ``load_structure`` so both PDB and mmCIF inputs are supported
+    consistently (model 1 only, heavy atoms only, first altloc only).
+
     Atom names of a generated ligand follow the predictor's own numbering, which is
     not stable across inputs; ``elements`` selects the group by chemistry instead and
     ``n_atoms`` asserts the expected size so a renumbering cannot pass silently.
     """
+    st = load_structure(path)
+    target_chain = selector['chain']
     names = set(selector.get('atom_names', []))
     elements = {e.upper() for e in selector.get('elements', [])}
-    atoms = {}
-    residues = set()
-    seen_alt = set()
-    for line in Path(path).read_text().splitlines():
-        if line[:6] == 'ENDMDL':
-            break
-        if line[:6] != 'HETATM' or len(line) < 54 or line[21] != selector['chain']:
+    atoms: dict[str, np.ndarray] = {}
+    matched_components: set[str] = set()
+    for comp in st.components:
+        if comp.chain != target_chain:
             continue
-        name = line[12:16].strip()
-        if names and name not in names:
-            continue
-        element = line[76:78].strip().upper() or name[0]
-        if element in ('H', 'D'):
-            continue
-        if elements and element not in elements:
-            continue
-        altloc = line[16]
-        res_key = line[17:27]
-        if altloc not in (' ', ''):
-            alt_key = (res_key, name)
-            if alt_key in seen_alt:
+        comp_matched = False
+        for name, elem, xyz in zip(comp.atom_names, comp.elements, comp.xyz):
+            if names and name not in names:
                 continue
-            seen_alt.add(alt_key)
-        residues.add(res_key)
-        if name in atoms:
-            raise ValueError(f'{path}: ambiguous atom {name}')
-        atoms[name] = [float(line[a:b]) for a,b in ((30,38),(38,46),(46,54))]
+            elem_u = (elem or (name[:1] if name else '')).upper()
+            if elem_u in ('H', 'D'):
+                continue
+            if elements and elem_u not in elements:
+                continue
+            comp_matched = True
+            if name in atoms:
+                raise ValueError(f'{path}: ambiguous atom {name}')
+            atoms[name] = xyz
+        if comp_matched:
+            matched_components.add(comp.id)
     expected = selector.get('n_atoms')
-    if (not atoms or len(residues) != 1 or (names and names != set(atoms))
+    if (not atoms or len(matched_components) != 1 or (names and names != set(atoms))
             or (expected is not None and len(atoms) != expected)):
         raise ValueError(f'{path}: missing or ambiguous fragment selector {selector}')
-    return np.asarray(list(atoms.values()))
+    return np.asarray(list(atoms.values()), dtype=float)
 
 
 def interface_positions(paths, protein_chain, fragment_a, fragment_b, cutoff=5.0,

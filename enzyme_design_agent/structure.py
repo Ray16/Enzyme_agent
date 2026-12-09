@@ -75,6 +75,7 @@ class Component:
     xyz: np.ndarray                      # (n_atoms, 3)
     elements: tuple[str, ...] = ()
     atom_names: tuple[str, ...] = ()
+    icode: str = ""
 
     @property
     def n_atoms(self) -> int:
@@ -156,7 +157,7 @@ def _element(line: str, name: str, resname: str = "", is_het: bool = False) -> s
 def _assemble_structure(
     path: Path,
     residues: dict[tuple[str, int, str], dict],
-    het: dict[tuple[str, str, int], dict],
+    het: dict[tuple[str, str, int, str, str], dict],
 ) -> Structure:
     res_list = [
         Residue(
@@ -169,16 +170,31 @@ def _assemble_structure(
 
     # One het residue in a chain -> the chain id IS the component id.
     per_chain: dict[str, int] = {}
-    for (c, _rn, _num) in het:
+    for (c, _rn, _num, _ic, _dis) in het:
         per_chain[c] = per_chain.get(c, 0) + 1
     comps = []
-    for (c, resname, num), d in sorted(het.items()):
-        cid = c if per_chain[c] == 1 else f"{c}:{resname}{num}"
+    seen_cids: set[str] = set()
+    for (c, resname, num, icode, disambig), d in sorted(het.items()):
+        if per_chain[c] == 1:
+            cid = c
+        else:
+            base = f"{c}:{resname}{num}{icode}"
+            cid = f"{base}:{disambig}" if (disambig and (base in seen_cids or any(
+                k[0] == c and k[1] == resname and k[2] == num and k[3] == icode and k[4] != disambig
+                for k in het
+            ))) else base
+            if cid in seen_cids:
+                suffix = 2
+                while f"{cid}#{suffix}" in seen_cids:
+                    suffix += 1
+                cid = f"{cid}#{suffix}"
+        seen_cids.add(cid)
         comps.append(Component(
             id=cid, chain=c, resname=resname, resnum=num,
             xyz=np.asarray(d["xyz"], dtype=float),
             elements=tuple(d["elements"]),
             atom_names=tuple(d["atom_names"]),
+            icode=icode,
         ))
 
     return Structure(path=str(path), residues=res_list, components=comps)
@@ -231,11 +247,11 @@ def _load_mmcif(p: Path, text: str, keep_water: bool) -> Structure:
         return default
 
     residues: dict[tuple[str, int, str], dict] = {}
-    het: dict[tuple[str, str, int], dict] = {}
+    het: dict[tuple[str, str, int, str, str], dict] = {}
     seen_alt: set[tuple] = set()
     first_model: str | None = None
 
-    for row in rows:
+    for row_idx, row in enumerate(rows):
         rec = _get(row, "_atom_site.group_PDB", default="ATOM").upper()
         if rec not in ("ATOM", "HETATM"):
             continue
@@ -252,12 +268,19 @@ def _load_mmcif(p: Path, text: str, keep_water: bool) -> Structure:
         chain = _get(row, "_atom_site.auth_asym_id", "_atom_site.label_asym_id", default="A")
         resname = _get(row, "_atom_site.auth_comp_id", "_atom_site.label_comp_id").upper()
         seq_s = _get(row, "_atom_site.auth_seq_id", "_atom_site.label_seq_id")
+        has_int_seq = False
         try:
             resnum = int(seq_s)
+            has_int_seq = True
         except ValueError:
             resnum = 1
         icode = _get(row, "_atom_site.pdbx_PDB_ins_code")
-        atom_key = (chain, resnum, icode, resname, name)
+        disambig = ""
+        if not has_int_seq:
+            ent = _get(row, "_atom_site.label_entity_id", default="")
+            lasym = _get(row, "_atom_site.label_asym_id", default="")
+            disambig = f"e{ent}" if ent else (f"a{lasym}" if lasym else f"r{row_idx}")
+        atom_key = (chain, resnum, icode, resname, disambig, name)
         if altloc:
             if atom_key in seen_alt:
                 continue
@@ -284,7 +307,7 @@ def _load_mmcif(p: Path, text: str, keep_water: bool) -> Structure:
         else:
             if not keep_water and resname in WATER_RESNAMES:
                 continue
-            k2 = (chain, resname, resnum)
+            k2 = (chain, resname, resnum, icode, disambig)
             d2 = het.setdefault(k2, {"xyz": [], "elements": [], "atom_names": []})
             d2["xyz"].append(xyz)
             d2["elements"].append(elem)
@@ -308,7 +331,7 @@ def load_structure(path: str | Path, keep_water: bool = False) -> Structure:
         return _load_mmcif(p, text, keep_water=keep_water)
 
     residues: dict[tuple[str, int, str], dict] = {}
-    het: dict[tuple[str, str, int], dict] = {}
+    het: dict[tuple[str, str, int, str, str], dict] = {}
     seen_alt: set[tuple] = set()
 
     for line in text.splitlines():
@@ -349,7 +372,7 @@ def load_structure(path: str | Path, keep_water: bool = False) -> Structure:
         else:
             if not keep_water and resname in WATER_RESNAMES:
                 continue
-            k2 = (chain, resname, resnum)
+            k2 = (chain, resname, resnum, icode, "")
             d2 = het.setdefault(k2, {"xyz": [], "elements": [], "atom_names": []})
             d2["xyz"].append(xyz)
             d2["elements"].append(elem)

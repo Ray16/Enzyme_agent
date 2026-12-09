@@ -31,6 +31,7 @@ from enzyme_discovery_agent import config
 from enzyme_discovery_agent.capabilities import create_run_dir, init_capabilities
 from enzyme_discovery_agent.context import compact_for_llm
 from enzyme_discovery_agent.llm.client import LLMClient, TokenUsage
+from enzyme_core.handoff_contract import loads_strict_json as _loads_strict_json
 from enzyme_core.state_store import atomic_write_text as _atomic_write_text
 from enzyme_discovery_agent.tool_registry import execute_tool, get_tool_info
 
@@ -119,13 +120,62 @@ _STRATEGY_BY_TOOL = {
 }
 
 
+_VALID_DESIGN_HANDOFF_KINDS = frozenset({
+    "enzyme_design_request",
+    "de_novo_design_request",
+})
+
+
+def _validate_design_handoff(payload: object, path: Path) -> dict:
+    """Validate an incoming modeling-to-design handoff document."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"Design handoff must be a JSON object: {path}")
+    kind = payload.get("kind")
+    if kind not in _VALID_DESIGN_HANDOFF_KINDS:
+        raise ValueError(
+            f"Unsupported design handoff kind {kind!r} in {path}; "
+            f"expected one of {sorted(_VALID_DESIGN_HANDOFF_KINDS)}"
+        )
+    if "reference_model" in payload and payload["reference_model"] is not None:
+        if not isinstance(payload["reference_model"], dict):
+            raise ValueError(f"Design handoff reference_model must be an object: {path}")
+    if "reference_candidates" in payload and payload["reference_candidates"] is not None:
+        cands = payload["reference_candidates"]
+        if not isinstance(cands, list) or not all(isinstance(c, dict) for c in cands):
+            raise ValueError(f"Design handoff reference_candidates must be a list of objects: {path}")
+    if "source_report" in payload and payload["source_report"] is not None:
+        if not isinstance(payload["source_report"], dict):
+            raise ValueError(f"Design handoff source_report must be an object: {path}")
+    return payload
+
+
+def _extract_handoff_scaffold(handoff: dict) -> str | None:
+    """Return the primary candidate structure path from a modeling handoff, if present."""
+    for cand in handoff.get("reference_candidates") or []:
+        if isinstance(cand, dict):
+            for key in ("selected_pose", "structure_path"):
+                val = cand.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    ref = handoff.get("reference_model")
+    if isinstance(ref, dict):
+        for key in ("selected_pose", "structure_path"):
+            val = ref.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in ("selected_pose", "scaffold_path"):
+        val = handoff.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _load_design_handoff(handoff_path: str | Path) -> tuple[dict, dict]:
-    """Load a structured structural-modeling design handoff JSON and its provenance."""
+    """Load and validate a structured structural-modeling design handoff JSON and its provenance."""
     resolved = Path(handoff_path).expanduser().resolve(strict=True)
     raw = resolved.read_bytes()
-    payload = json.loads(raw.decode("utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"Design handoff must be a JSON object: {resolved}")
+    payload = _loads_strict_json(raw)
+    payload = _validate_design_handoff(payload, resolved)
     provenance = {
         "path": str(resolved),
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -145,12 +195,17 @@ def _format_handoff_context(handoff: dict) -> str:
             "purpose",
             "requested_tool",
             "source_accession",
+            "source_report",
+            "source_discovery_run",
             "target",
+            "reference_model",
+            "reference_candidates",
             "catalytic_profile_summary",
             "soft_defect_design_targets",
             "failure_modes",
             "question",
             "cofold_evidence",
+            "note",
         )
         if handoff.get(k) is not None
     }
@@ -317,6 +372,8 @@ class EnzymeDesignAgent:
         handoff_data: dict | None = None
         if handoff_path is not None:
             handoff_data, self._source_handoff = _load_design_handoff(handoff_path)
+            if scaffold_path is None:
+                scaffold_path = _extract_handoff_scaffold(handoff_data)
         self.log(f"query: {query}")
         self.log(f"run_dir: {self.run_dir}")
         self._event("run_start", query=query, model=self.model_name,

@@ -8,6 +8,7 @@ cannot drift across backends.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,66 @@ THREAD_ENV_KEYS: tuple[str, ...] = (
     "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
 )
+
+
+def git_commit(repo_dir: str | Path | None) -> str | None:
+    """Return the HEAD git commit hash of ``repo_dir``, or None if unavailable."""
+    if not repo_dir:
+        return None
+    p = Path(repo_dir)
+    if not p.exists():
+        return None
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(p), "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        out, _ = proc.communicate(timeout=5)
+        if proc.returncode == 0 and out.strip():
+            return out.strip()
+        return None
+    except Exception:
+        return None
+
+
+def file_sha256(path: str | Path | None) -> str | None:
+    """Return the SHA-256 hex digest of a regular file, or None if unavailable."""
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def backend_provenance(
+    repo_dir: str | Path | None = None,
+    checkpoint_path: str | Path | None = None,
+) -> dict:
+    """Collect reproducible git-commit and checkpoint-hash provenance for a backend."""
+    ckpt = Path(checkpoint_path) if checkpoint_path else None
+    sha = file_sha256(ckpt) if ckpt and ckpt.is_file() else None
+    if sha is None and ckpt and ckpt.is_dir():
+        # Directory of model weights (e.g. AP Novo / HF snapshot): hash sorted filenames + sizes
+        entries = sorted(
+            f"{f.relative_to(ckpt)}:{f.stat().st_size}"
+            for f in ckpt.rglob("*") if f.is_file()
+        )
+        if entries:
+            sha = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+    return {
+        "repo_dir": str(repo_dir) if repo_dir else None,
+        "git_commit": git_commit(repo_dir),
+        "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
+        "checkpoint_sha256": sha,
+    }
 
 
 def short_hostname() -> str:

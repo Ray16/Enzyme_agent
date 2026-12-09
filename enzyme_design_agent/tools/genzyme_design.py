@@ -83,16 +83,29 @@ def _free_gpus(paths, minimum_gib=24):
 
 
 def _verify_protein(path, sequence=None):
-    """Check actual backbone coordinates and residue identities without torch."""
+    """Check actual backbone coordinates and residue identities without torch.
+
+    Stops at ``ENDMDL`` (model 1 only) and deduplicates alternate locations so
+    multi-model or altloc PDBs cannot corrupt residue/sequence checks.
+    """
     mapping = dict(zip(('ALA','ARG','ASN','ASP','CYS','GLU','GLN','GLY','HIS','ILE',
                         'LEU','LYS','MET','PHE','PRO','SER','THR','TRP','TYR','VAL'),
                        'ARNDCEQGHILKMFPSTWYV'))
     residues = {}
+    seen_alt = set()
     for line in path.read_text().splitlines():
+        if line.startswith('ENDMDL'):
+            break
         if not line.startswith('ATOM  '): continue
         if not all(math.isfinite(float(line[a:b])) for a,b in ((30,38),(38,46),(46,54))):
             raise ValueError('Non-finite GENzyme coordinates')
-        key = (line[21],line[22:27]); name = line[12:16].strip()
+        key = (line[21], line[22:27]); name = line[12:16].strip()
+        altloc = line[16] if len(line) > 16 else ' '
+        if altloc not in (' ', ''):
+            alt_key = (key, name)
+            if alt_key in seen_alt:
+                continue
+            seen_alt.add(alt_key)
         aa, atoms = residues.setdefault(key,(mapping.get(line[17:20].strip(),'?'),set()))
         atoms.add(name)
     observed = ''.join(v[0] for v in residues.values())

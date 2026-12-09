@@ -8,16 +8,41 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import inspect
 import json
 import os
 from pathlib import Path
 import random
 import runpy
+import subprocess
 import sys
 import textwrap
 import traceback
 import types
+
+
+def _git_commit(repo: Path) -> str | None:
+    try:
+        return subprocess.check_output(
+            ['git', '-C', str(repo), 'rev-parse', 'HEAD'],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+        ).strip() or None
+    except Exception:
+        return None
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with path.open('rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
 def _save(path, value):
@@ -128,9 +153,15 @@ def run(request, validate_only=False):
     # Replace only its sampling helper; do not modify the installed packages.
     scope = g['inverse_folding'].__globals__
     scope['iterative_sampling_raw'] = _microbatch(scope['iterative_sampling_raw'], request['inverse_fold_microbatch'])
+    provenance = dict(
+        git_commit=_git_commit(repo),
+        checkpoint_path=str(request['paths']['checkpoint']),
+        checkpoint_sha256=_file_sha256(Path(request['paths']['checkpoint'])),
+    )
     _save(out/'runtime_settings.json', dict(precision=precision,
         inverse_fold_microbatch=request['inverse_fold_microbatch'], inverse_fold_trials=8,
         gpu_name=torch.cuda.get_device_name(), n_protein_res=args.n_protein_res,
+        provenance=provenance,
         interpretation='Microbatching preserves eight inverse-folding trials; RNG scheduling differs from upstream batch-eight execution.'))
     args.eval.aa_temp = 0.1; args.eval.aa_noise = 20.0
     features = g['process_ligand'](g['process_smiles'](request['substrate_smiles']),
@@ -166,7 +197,7 @@ def run(request, validate_only=False):
             prot = scope['iterative_sampling_raw'](model.inpainting_model.net,
                 proteins=[g['ESMProtein'](sequence=pocket_seq, coordinates=pocket_coords)],
                 configs=[g['GenerationConfig'](track='structure', num_steps=args.num_inpaint_t, temperature=0.5)])[0]
-            ptm, plddt = prot.ptm.mean().item(), prot.plddt.mean().item()
+            pre_ptm, pre_plddt = prot.ptm.mean().item(), prot.plddt.mean().item()
             sequence = g['inverse_folding'](prot, pocket_coord=pocket_coords)
             if len(sequence) != args.n_protein_res or any(a not in 'ACDEFGHIKLMNPQRSTVWY' for a in sequence):
                 raise RuntimeError('Incomplete generated protein sequence')
@@ -175,15 +206,18 @@ def run(request, validate_only=False):
             (out/name/'sequence.fasta').write_text(f'>{name} seed={seed}\n{sequence}\n')
             record = dict(id=name, seed=seed, sequence=sequence, fasta=f'{name}/sequence.fasta',
                 protein_pdb=f'{name}/protein.pdb', pocket_pdb=f'{name}/pocket_0.pdb',
-                ptm=ptm, mean_plddt=plddt,
-                upstream_confidence_filter_passed=bool(ptm>request['ptm_filter'] or plddt>request['plddt_filter']))
+                pre_inverse_folding_backbone_ptm=pre_ptm,
+                pre_inverse_folding_backbone_plddt=pre_plddt,
+                post_design_confidence_status='pending_refolding',
+                upstream_pre_invfold_filter_passed=bool(pre_ptm>request['ptm_filter'] or pre_plddt>request['plddt_filter']))
             designs.append(record); records.append(dict(seed=seed,status='generated'))
             _save(out/'progress.json', dict(designs=len(designs), attempts=records))
             print(f'Generated {name}', flush=True)
             if len(designs) == request['num_designs']: break
     _save(out/'result.json', dict(designs=designs, attempts=records,
         requested_designs=request['num_designs'], activity_validated=False,
-        interpretation='Confidence filters are reported, and all generated candidates are retained. Cofold geometry and functional evaluation are separate. Protein coordinates and confidence come from the inpainted model before final sequence assignment, following upstream.'))
+        provenance=provenance,
+        interpretation='pre_inverse_folding_backbone_ptm/plddt come from the apo inpainted backbone BEFORE final inverse-folding sequence assignment; post-design confidence requires independent holo refolding.'))
 
 
 if __name__ == '__main__':

@@ -29,8 +29,10 @@ def prepare(spec_path, output_dir):
     if not spec.get('selection_evidence') or not spec.get('metrics'):
         raise ValueError('Selection evidence and separate metric definitions are required')
     candidates = spec.get('candidates', [])
-    if not isinstance(spec.get('n_samples'), int) or spec['n_samples'] < 1:
+    if not isinstance(spec.get('n_samples'), int) or isinstance(spec.get('n_samples'), bool) or spec['n_samples'] < 1:
         raise ValueError('n_samples must be a positive integer')
+    if type(spec.get('seed')) is not int:
+        raise ValueError('seed must be an integer')
     if not candidates:
         raise ValueError('No candidates supplied')
     out = Path(output_dir).resolve()

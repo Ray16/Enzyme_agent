@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -179,6 +180,10 @@ def _build_input_jobs(
 # --------------------------------------------------------------------------
 # Result parsing
 # --------------------------------------------------------------------------
+_CANONICAL_AA = frozenset("ACDEFGHIKLMNPQRSTVWY")
+_LEN_STEM_RE = re.compile(r"_len(\d+)_sample_")
+
+
 def _read_sequence(seq_path: Path) -> str:
     """First co-generated amino-acid sequence from a DISCO sequences/*.txt file."""
     if not seq_path.exists():
@@ -194,28 +199,58 @@ def _read_sequence(seq_path: Path) -> str:
             continue
         if not started or not line or line.startswith("ligand_smiles"):
             continue
-        # protein lines look like "<chain> <SEQ>" or just the raw sequence;
-        # keep only residue letters.
-        token = line.split()[-1]
-        if token.isalpha():
+        parts = line.split()
+        token = parts[-1] if parts else ""
+        if token:
             seq_lines.append(token)
-    return "".join(seq_lines)
+    return "".join(seq_lines).strip()
 
 
-def _collect_designs(dump_dir: Path, max_rows: int = 60) -> tuple[list[dict], int, int]:
-    """Gather (rows, n_designs, n_errors) from a DISCO dump directory."""
+def _validate_disco_sequence(seq: str, expected_len: int | None = None) -> str | None:
+    """Return an error reason if ``seq`` is empty, non-canonical, or wrong length."""
+    if not seq:
+        return "missing or empty sequence"
+    bad = sorted({ch for ch in seq if ch not in _CANONICAL_AA})
+    if bad:
+        return f"non-canonical amino acid characters: {''.join(bad[:6])}"
+    if expected_len is not None and len(seq) != expected_len:
+        return f"sequence length {len(seq)} != expected {expected_len}"
+    return None
+
+
+def _collect_designs(
+    dump_dir: Path,
+    max_rows: int = 60,
+    *,
+    enforce_stem_length: bool = False,
+) -> tuple[list[dict], int, int]:
+    """Gather (rows, n_designs, n_errors) from a DISCO dump directory.
+
+    Rejects designs with missing/empty sequences or non-canonical amino acids
+    (and, when ``enforce_stem_length=True``, length mismatches against the
+    ``_len<N>_sample_`` stem); rejected PDBs are counted in ``n_errors``.
+    """
     pdbs_dir = dump_dir / "pdbs"
     seq_dir = dump_dir / "sequences"
     err_dir = dump_dir / "ERR"
     rows: list[dict] = []
     n = 0
+    invalid = 0
     if pdbs_dir.is_dir():
         for pdb in sorted(pdbs_dir.glob("*_sample_*.pdb")):
+            stem = pdb.stem  # <name>_sample_<seed>
+            seq = _read_sequence(seq_dir / f"{stem}.txt")
+            m_len = _LEN_STEM_RE.search(stem)
+            expected_len = int(m_len.group(1)) if m_len else None
+            err_reason = _validate_disco_sequence(
+                seq, expected_len=expected_len if enforce_stem_length else None,
+            )
+            if err_reason is not None:
+                invalid += 1
+                continue
             n += 1
             if len(rows) >= max_rows:
                 continue
-            stem = pdb.stem  # <name>_sample_<seed>
-            seq = _read_sequence(seq_dir / f"{stem}.txt")
             lig_file = pdbs_dir / f"{stem}_ligands.txt"
             ligands = []
             if lig_file.exists():
@@ -223,14 +258,18 @@ def _collect_designs(dump_dir: Path, max_rows: int = 60) -> tuple[list[dict], in
                     parts = line.split(maxsplit=1)
                     if len(parts) == 2 and parts[0] == "ligand_smiles":
                         ligands.append(parts[1].strip())
-            rows.append({
+            row = {
                 "design": stem,
                 "pdb": str(pdb),
                 "sequence_length": len(seq),
                 "sequence": seq,
                 "ligands": ligands,
-            })
-    n_errors = sum(1 for _ in err_dir.glob("*.txt")) if err_dir.is_dir() else 0
+            }
+            if expected_len is not None and len(seq) != expected_len:
+                row["expected_length"] = expected_len
+                row["length_mismatch"] = True
+            rows.append(row)
+    n_errors = (sum(1 for _ in err_dir.glob("*.txt")) if err_dir.is_dir() else 0) + invalid
     return rows, n, n_errors
 
 
@@ -536,6 +575,7 @@ def design_enzyme_with_disco(
         "elapsed_s": round(elapsed, 1),
         "gpu_used": gpus[0],
         "host": socket.gethostname().split(".")[0],
+        "provenance": _runtime.backend_provenance(config.DISCO_DIR, config.DISCO_CHECKPOINT),
         "requested": {
             "lengths": lengths,
             "num_seeds": num_seeds,

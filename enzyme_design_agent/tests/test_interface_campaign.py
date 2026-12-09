@@ -46,7 +46,7 @@ class CampaignTest(unittest.TestCase):
             root=Path(d);p=root/'source.pdb'
             InterfaceTest().write(p,0,1,2)
             spec={'schema_version':'saturation-1','selection_evidence':'Explicit user shortlist',
-                  'metrics':{'alignment':'user supplied'},'n_samples':50,
+                  'metrics':{'alignment':'user supplied'},'n_samples':50,'seed':42,
                   'candidates':[{'id':'candidate_x','selection_reason':'Retrieved evidence',
                       'assembly_status':'specified monomer','structure_path':str(p),
                       'sequence':'A','protein_chain':'A','anchor':'B','components':['B','C'],

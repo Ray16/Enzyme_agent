@@ -40,6 +40,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -49,6 +50,7 @@ from pathlib import Path
 from enzyme_discovery_agent import config
 from enzyme_discovery_agent.tool_registry import tool
 
+from ..structure import load_structure
 from . import _runtime
 
 _STAGES = ("generation", "resequence", "folding", "evaluation")
@@ -240,7 +242,77 @@ def _build_manifest(
         }
     if evaluation_suite:
         manifest["evaluation"] = {"suite": evaluation_suite}
+    manifest["provenance"] = _runtime.backend_provenance(
+        config.APNOVO_DIR, config.APNOVO_GENERATOR_MODEL_DIR
+    )
     return manifest
+
+
+_MOTIF_RES_RE = re.compile(r"^([A-Za-z0-9]+)(\d+)(?:-(\d+))?$")
+_CANONICAL_AA = frozenset("ACDEFGHIKLMNPQRSTVWY")
+
+
+def _validate_motif_against_cif(motif_cif_path: Path, motif_str: str) -> list[str]:
+    """Verify every residue and ligand chain referenced by ``motif_str`` exists in ``motif_cif_path``."""
+    st = load_structure(motif_cif_path)
+    res_set = {(r.chain, r.resnum) for r in st.residues}
+    comp_chains = {c.chain for c in st.components}
+    comp_res = {(c.chain, c.resnum) for c in st.components}
+
+    missing: list[str] = []
+    segments = [seg.strip() for seg in motif_str.split("/") if seg.strip()]
+    for seg_idx, seg in enumerate(segments):
+        head = seg.split("|", 1)[0].strip()
+        for tok in head.split(","):
+            tok = tok.strip()
+            if not tok or tok == "{}" or tok.isdigit():
+                continue
+            m = _MOTIF_RES_RE.match(tok)
+            if not m:
+                continue
+            chain, start_s, end_s = m.group(1), m.group(2), m.group(3)
+            start = int(start_s)
+            end = int(end_s) if end_s else start
+            if seg_idx > 0:
+                if chain not in comp_chains and (chain, start) not in res_set:
+                    missing.append(tok)
+            else:
+                for rn in range(start, end + 1):
+                    if (chain, rn) not in res_set and (chain, rn) not in comp_res:
+                        if chain in comp_chains and end_s is None:
+                            continue
+                        missing.append(f"{chain}{rn}")
+                        break
+    return missing
+
+
+def _validate_apnovo_cif(
+    cif_path: Path,
+    *,
+    required_ligand_chains: set[str] | None = None,
+    expected_length: int | None = None,
+) -> tuple[bool, str, str]:
+    """Validate an AP Novo generated/resequenced CIF.
+
+    Returns ``(ok, sequence, error_reason)``.
+    """
+    try:
+        st = load_structure(cif_path)
+    except (OSError, ValueError) as exc:
+        return False, "", f"unreadable structure: {exc}"
+    if not st.residues:
+        return False, "", "no protein residues"
+    seq = "".join(r.aa1 for r in st.residues)
+    if not seq or any(ch not in _CANONICAL_AA for ch in seq):
+        return False, "", f"non-canonical sequence: {seq[:32]!r}"
+    if expected_length is not None and len(seq) != expected_length:
+        return False, seq, f"length {len(seq)} != expected {expected_length}"
+    if required_ligand_chains:
+        present = {c.chain for c in st.components}
+        missing = sorted(required_ligand_chains - present)
+        if missing:
+            return False, seq, f"missing ligand chain(s): {','.join(missing)}"
+    return True, seq, ""
 
 
 # --------------------------------------------------------------------------
@@ -623,6 +695,44 @@ def design_de_novo_enzyme(
             "summary": "motif_str is required (it describes how the motif is laid out in the design).",
             "data": None,
             "suggestions": ["Example: 'A1,A2|10-100,{},2-80,{},10-100/B1'."],
+        }
+    if partial_diffusion_input_file:
+        pd_path = Path(partial_diffusion_input_file).expanduser()
+        if not pd_path.is_file():
+            return {
+                "status": "error",
+                "summary": f"partial_diffusion_input_file not found: {pd_path}",
+                "data": None,
+                "suggestions": ["Provide an existing CIF/PDB scaffold for partial diffusion."],
+            }
+        if not (1 <= int(partial_diffusion_num_steps) <= int(num_sampling_steps)):
+            return {
+                "status": "error",
+                "summary": (
+                    f"Invalid partial_diffusion_num_steps={partial_diffusion_num_steps}: "
+                    f"must satisfy 1 <= partial_diffusion_num_steps <= num_sampling_steps ({num_sampling_steps})."
+                ),
+                "data": {
+                    "partial_diffusion_num_steps": int(partial_diffusion_num_steps),
+                    "num_sampling_steps": int(num_sampling_steps),
+                },
+                "suggestions": ["Lower partial_diffusion_num_steps or raise num_sampling_steps."],
+            }
+    try:
+        missing_motif = _validate_motif_against_cif(motif, motif_str)
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "summary": f"Could not validate motif_str against {motif}: {exc}",
+            "data": None,
+            "suggestions": ["Check that motif_cif_path is a valid CIF or PDB file."],
+        }
+    if missing_motif:
+        return {
+            "status": "error",
+            "summary": f"Motif residues/chains not found in {motif.name}: {', '.join(missing_motif[:10])}",
+            "data": {"missing_motif_tokens": missing_motif, "motif_cif_path": str(motif)},
+            "suggestions": ["Inspect the motif CIF chains and residue numbering before launching."],
         }
     if resequence and any("LigandMPNN" in m for m in info["optional"]):
         return {

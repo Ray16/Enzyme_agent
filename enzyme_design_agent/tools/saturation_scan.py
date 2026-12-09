@@ -267,7 +267,8 @@ def build_saturation_library(
 
     try:
         st = load_structure(path)
-        seq = st.sequence(protein_chain or None)
+        target_chain = protein_chain or (st.protein_chains() or ("",))[0]
+        seq = st.sequence(target_chain or None)
     except (ValueError, OSError) as exc:
         return {
             "status": "error",
@@ -279,7 +280,7 @@ def build_saturation_library(
             ],
         }
 
-    pos_pairs = _parse_positions(positions, seq)
+    pos_pairs = _parse_positions(positions, seq, protein_chain=target_chain)
     if isinstance(pos_pairs, dict):
         return pos_pairs
 
@@ -337,30 +338,76 @@ def build_saturation_library(
     }
 
 
-def _parse_positions(spec: str, seq: str):
-    """Residue numbers from a comma list or a positions TSV -> [(resnum, wt_aa)]."""
+def _parse_positions(spec: str, seq: str, protein_chain: str | None = None):
+    """Residue numbers from a comma list or a positions TSV -> [(resnum, wt_aa)].
+
+    When reading a positions TSV, preserves ``chain`` and ``wt_aa`` columns so
+    chain mismatches and wild-type numbering mismatches fail loudly instead of
+    being silently overwritten from ``seq[n - 1]``.
+    """
     spec = spec.strip()
     if not spec:
         return {"status": "error", "summary": "No positions given.", "data": None,
                 "suggestions": ["Run scan_design_pocket first, or list residue numbers."]}
 
     p = Path(spec).expanduser()
-    nums: list[int] = []
+    pairs_by_num: dict[int, str] = {}
     if p.is_file():
         import csv as _csv
         with p.open() as fh:
             for row in _csv.DictReader(fh, delimiter="\t"):
-                if "resnum" in row and row["resnum"]:
-                    nums.append(int(row["resnum"]))
-        if not nums:
+                raw_rn = (row.get("resnum") or "").strip()
+                if not raw_rn:
+                    continue
+                try:
+                    rn = int(raw_rn)
+                except ValueError:
+                    return {
+                        "status": "error",
+                        "summary": f"Non-integer resnum {raw_rn!r} in {p}",
+                        "data": None,
+                        "suggestions": ["Pass a positions TSV from scan_design_pocket."],
+                    }
+                row_chain = (row.get("chain") or "").strip()
+                if protein_chain and row_chain and row_chain != protein_chain:
+                    return {
+                        "status": "error",
+                        "summary": (
+                            f"Position {rn} in {p} belongs to chain {row_chain!r}, "
+                            f"expected protein_chain {protein_chain!r}."
+                        ),
+                        "data": None,
+                        "suggestions": [
+                            "Pass the matching protein_chain or re-run scan_design_pocket for the target chain."
+                        ],
+                    }
+                if not 1 <= rn <= len(seq):
+                    return {
+                        "status": "error",
+                        "summary": f"Positions outside the sequence (length {len(seq)}): [{rn}]",
+                        "data": None,
+                        "suggestions": ["The positions and the structure disagree on numbering."],
+                    }
+                row_wt = (row.get("wt_aa") or "").strip().upper()
+                wt = row_wt if row_wt else seq[rn - 1]
+                if rn in pairs_by_num and pairs_by_num[rn] != wt:
+                    return {
+                        "status": "error",
+                        "summary": f"Conflicting wt_aa for position {rn} in {p}: {pairs_by_num[rn]} vs {wt}",
+                        "data": None,
+                        "suggestions": ["Re-derive the positions TSV from a single scaffold."],
+                    }
+                pairs_by_num[rn] = wt
+        if not pairs_by_num:
             return {"status": "error", "summary": f"No 'resnum' column in {p}",
                     "data": None, "suggestions": ["Pass a positions TSV from scan_design_pocket."]}
-    else:
-        try:
-            nums = [int(x) for x in spec.replace(" ", "").split(",") if x]
-        except ValueError:
-            return {"status": "error", "summary": f"Could not read positions from {spec!r}",
-                    "data": None, "suggestions": ["Give '20,143,190' or a positions TSV path."]}
+        return [(n, pairs_by_num[n]) for n in sorted(pairs_by_num)]
+
+    try:
+        nums = [int(x) for x in spec.replace(" ", "").split(",") if x]
+    except ValueError:
+        return {"status": "error", "summary": f"Could not read positions from {spec!r}",
+                "data": None, "suggestions": ["Give '20,143,190' or a positions TSV path."]}
 
     bad = [n for n in nums if not 1 <= n <= len(seq)]
     if bad:
