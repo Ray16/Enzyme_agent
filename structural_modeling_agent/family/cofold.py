@@ -323,6 +323,11 @@ def main(argv=None):
                         )
                         continue
                     receipt = execute_job(job, json.loads(args.backend.read_text()), folder)
+                    if receipt.get("status") == "existing_in_pool":
+                        atomic_write_json(folder / "reuse_pending_analysis.json", {**receipt, "job": job})
+                        publish_results(args.out, jobs)
+                        seen.add(job["id"])
+                        continue
                     analysis = analyze_outputs(job, receipt)
                     atomic_write_json(
                         complete,

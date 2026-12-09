@@ -35,7 +35,8 @@ def cap_native_threads():
 def memory_failure(log, error=''):
     text=(str(error)+'\n'+log).lower()
     return any(value in text for value in ('cuda out of memory','cuda error: out of memory',
-        'ran out of memory, skipping batch','torch.outofmemoryerror'))
+        'ran out of memory, skipping batch','torch.outofmemoryerror',
+        'rc=-9','returncode=-9','sigkill'))
 
 
 def eligible_gpus(choices, inventory, policy):
@@ -96,7 +97,7 @@ def chemical_component_sources(document,state_dir):
         path=cache/(ccd+'.cif');url='https://files.rcsb.org/ligands/download/'+ccd+'.cif'
         if not path.exists():
             response=requests.get(url,timeout=(30,60));response.raise_for_status()
-            temporary=path.with_suffix('.tmp');temporary.write_bytes(response.content);os.replace(temporary,path)
+            temporary=path.with_name(f'{path.name}.{os.getpid()}.tmp');temporary.write_bytes(response.content);os.replace(temporary,path)
         block=gemmi.cif.read_file(str(path)).sole_block()
         if gemmi.cif.as_string(block.find_value('_chem_comp.id'))!=ccd:raise ValueError('CCD definition mismatches requested component')
         result[ccd]={'path':str(path),'sha256':sha(path),'source_url':url,'source_id':'CCD:'+ccd}
@@ -275,10 +276,25 @@ def worker(job):
             target=destination/file.name
             if target.exists() or target.is_symlink(): raise RuntimeError('Output slot already exists; preserve for reconciliation')
             target.symlink_to(file)
+        provenance={'python_version':sys.version.split()[0],'host':socket.gethostname()}
+        try:
+            import importlib.metadata as _ilm
+            provenance['boltz_version']=_ilm.version('boltz')
+        except Exception:
+            pass
+        try:
+            import torch as _torch
+            provenance['torch_version']=getattr(_torch,'__version__',None)
+            provenance['cuda_version']=getattr(getattr(_torch,'version',None),'cuda',None)
+            if _torch.cuda.is_available():
+                provenance['gpu_name']=_torch.cuda.get_device_name(0)
+        except Exception:
+            pass
         producer={'input_sha256':request['input_sha256'],'execution_sha256':request['execution_sha256'],
                   'predictions':[{'path':str(p),'sha256':sha(p)} for p in destination.glob('*.pdb')],
                   'producer':receipt,'mode':profile,'seed':seed,'chemical_component_sources':component_sources,
                   'ligand_atom_maps':ligand_atom_maps,
+                  'provenance':provenance,
                   'format_policy':{'generic_ligand_residue_names':['LIG']}}
         write(job/'prediction_manifest.json',producer)
         receipt.update(status='complete',prediction_dir=str(destination),prediction_manifest=str(job/'prediction_manifest.json'),
@@ -368,7 +384,8 @@ def adapter():
             pool_check=check_prediction_pool(document,POOL)
             write(job/'reuse_check.json',pool_check)
             if pool_check['existing_predictions']:
-                receipt={'idempotency_key':key,'status':'failed',
+                receipt={'idempotency_key':key,'status':'existing_in_pool',
+                         'pool':pool_check['pool'],
                          'error':'Existing canonical-pool cofold: inspect and validate it; automatic recofolding is disabled.'}
                 write(job/'receipt.json',receipt);print(json.dumps(receipt));return
             attempts=list((ROOT/'backend_jobs').glob('*/request.json'))

@@ -54,7 +54,9 @@ def main():
     record["physical_gpu_index"] = os.environ["CUDA_VISIBLE_DEVICES"]
     record["status"] = "started"
     path = out / f"{record['host']}-{os.getpid()}.json"
-    atomic_json(path, record)
+    record_lock = threading.Lock()
+    with record_lock:
+        atomic_json(path, record)
     stopped = threading.Event()
 
     def monitor():
@@ -62,8 +64,9 @@ def main():
             try:
                 resource_check(True)
             except Exception as exc:
-                record.update(status="stopped_resource_check", error=str(exc))
-                atomic_json(path, record)
+                with record_lock:
+                    record.update(status="stopped_resource_check", error=str(exc))
+                    atomic_json(path, record)
                 os.kill(os.getpid(), signal.SIGTERM)
                 return
 
@@ -79,18 +82,21 @@ def main():
         # Keep the reservation until the master's shutdown reaches that thread.
         import westpa
         westpa.rc.work_manager.join()
-        if record["status"] == "started":
-            record["status"] = "worker_exited"
+        with record_lock:
+            if record["status"] == "started":
+                record["status"] = "worker_exited"
     except BaseException:
-        if record["status"] == "started":
-            record["status"] = "worker_interrupted"
+        with record_lock:
+            if record["status"] == "started":
+                record["status"] = "worker_interrupted"
         raise
     finally:
         stopped.set()
         watcher.join(timeout=1)
         # Reparented ZMQ helper processes remain ours until explicitly reaped.
-        record["cleanup_descendant_pids"] = cleanup_descendants()
-        atomic_json(path, record)
+        with record_lock:
+            record["cleanup_descendant_pids"] = cleanup_descendants()
+            atomic_json(path, record)
         for sig, handler in previous_signals.items():
             signal.signal(sig, handler)
 

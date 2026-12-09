@@ -142,7 +142,8 @@ def ee_dft_barrier(path_dir, out, *, xc="wb97m-v", basis="def2-svp", scf="soscf"
                             'Scan geometries have no DFT stationarity or connectivity certificate',
                             'No thermal or ensemble free energy'],
                note="EE-DFT//scan geometries with fixed bulk and a common partition.")
-    Path(out).write_text(json.dumps(res, indent=2) + "\n")
+    from .jobs import atomic_json
+    atomic_json(Path(out), res)
     print(f"\nΔE‡ = {dEa:.1f} kcal/mol   ΔE_rxn = {dErxn:+.1f} kcal/mol  -> {out}", flush=True)
     return res
 

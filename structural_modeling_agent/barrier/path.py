@@ -58,28 +58,31 @@ def explore(snapshot,out,*,route='concerted',images=9,max_steps=60,wall_seconds=
         else:raise ValueError('Unknown route')
         targets.append((df0+(form_end-df0)*lf,db0+(break_end-db0)*lb))
     records=[]
-    for image,(df,db) in enumerate(targets):
-        if time.monotonic()-t0>wall_seconds:break
-        a.set_constraint()
-        for moving,first,second,target in [(forming_group,i,j,df),(leaving_group,k,j,db)]:
-            vector=a.positions[first]-a.positions[second];current=np.linalg.norm(vector)
-            a.positions[moving]+=(target/current-1)*vector
-        a.set_constraint([FixBondLengths([(i,j),(j,k)],bondlengths=[df,db],tolerance=1e-8),FixAtoms(indices=frozen)])
-        opt=LBFGS(a,logfile=str(out/f'image{image:03d}.opt.log'),maxstep=0.08)
-        def save():
+    try:
+        for image,(df,db) in enumerate(targets):
+            if time.monotonic()-t0>wall_seconds:break
+            a.set_constraint()
+            for moving,first,second,target in [(forming_group,i,j,df),(leaving_group,k,j,db)]:
+                vector=a.positions[first]-a.positions[second];current=np.linalg.norm(vector)
+                a.positions[moving]+=(target/current-1)*vector
+            a.set_constraint([FixBondLengths([(i,j),(j,k)],bondlengths=[df,db],tolerance=1e-8),FixAtoms(indices=frozen)])
+            opt=LBFGS(a,logfile=str(out/f'image{image:03d}.opt.log'),maxstep=0.08)
+            def save():
+                np.save(out/f'image{image:03d}.positions.npy',a.positions)
+                if time.monotonic()-t0>wall_seconds:raise TimeoutError('Relaxed-path wall budget reached')
+            opt.attach(save,interval=5)
+            try:converged=bool(opt.run(fmax=0.1,steps=max_steps))
+            except TimeoutError:
+                save_path=out/f'image{image:03d}.positions.npy';np.save(save_path,a.positions);break
             np.save(out/f'image{image:03d}.positions.npy',a.positions)
-            if time.monotonic()-t0>wall_seconds:raise TimeoutError('Relaxed-path wall budget reached')
-        opt.attach(save,interval=5)
-        try:converged=bool(opt.run(fmax=0.1,steps=max_steps))
-        except TimeoutError:
-            save_path=out/f'image{image:03d}.positions.npy';np.save(save_path,a.positions);break
-        np.save(out/f'image{image:03d}.positions.npy',a.positions)
-        row=dict(image=image,forming_A=float(a.get_distance(i,j)),breaking_A=float(a.get_distance(j,k)),
-                 energy_eV=float(a.get_potential_energy()),optimization_converged=converged,
-                 steps=opt.nsteps,components=a.calc.last_components,high_diagnostics=getattr(a.calc,'high_diagnostics',{'potential':getattr(a.calc,'method',engine)+'/MM'}),
-                 positions=str((out/f'image{image:03d}.positions.npy').resolve()))
-        records.append(row);atomic_json(out/'progress.json',dict(images=records,wall_s=time.monotonic()-t0))
-        print(json.dumps(row),flush=True)
+            row=dict(image=image,forming_A=float(a.get_distance(i,j)),breaking_A=float(a.get_distance(j,k)),
+                     energy_eV=float(a.get_potential_energy()),optimization_converged=converged,
+                     steps=opt.nsteps,components=a.calc.last_components,high_diagnostics=getattr(a.calc,'high_diagnostics',{'potential':getattr(a.calc,'method',engine)+'/MM'}),
+                     positions=str((out/f'image{image:03d}.positions.npy').resolve()))
+            records.append(row);atomic_json(out/'progress.json',dict(images=records,wall_s=time.monotonic()-t0))
+            print(json.dumps(row),flush=True)
+    finally:
+        if hasattr(a.calc,'close'):a.calc.close()
     complete=len(records)==images
     result=dict(snapshot=str(Path(snapshot).resolve()),snapshot_sha256=sha256(Path(snapshot)/'input.json'),
        route=route,path_definition=definition,reference_engine=engine,requested_images=images,completed_images=len(records),images=records,
@@ -89,7 +92,6 @@ def explore(snapshot,out,*,route='concerted',images=9,max_steps=60,wall_seconds=
        limitations=['imposed seed path','target-level calibration or convergence required']+(['finite embedding sphere'] if engine in {'uma-xtb','dft'} else ['periodic native QM/MM model']),wall_s=time.monotonic()-t0)
     if records:result['diagnostic_max_gap_kcal']=(max(x['energy_eV'] for x in records)-records[0]['energy_eV'])*23.06054783
     atomic_json(out/'result.json',result)
-    if hasattr(a.calc,'close'):a.calc.close()
     return result
 
 

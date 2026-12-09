@@ -234,9 +234,10 @@ def scan_barrier(meta_path: str | Path, model: str = "uma-s-1p2", fast: bool = T
                                    breaking_bond_broken=bool(breaks), ts_s_A=round(ts_s, 2),
                                    ts_leg=ts_leg, ok=gate_ok),
                scan_curve=curve, scan_wall_s=round(time.time() - t0), dG_act_kcal=None)
+    from .jobs import atomic_json
     if wt is not None:
         out["wt_dE_act_kcal"] = wt; out["ddE_vs_wt_kcal"] = round(barrier - wt, 1)
-    json.dump(out, open(f"{prefix}.json", "w"), indent=2)
+    atomic_json(Path(f"{prefix}.json"), out)
     print(f"[{tag}] DeltaE-dagger = {barrier:+.1f} kcal/mol ({coordinate}"
           + (f" leg{ts_leg}" if ts_leg else "") + f") ; rxn = {rxn:+.1f} ; "
           f"gate {'PASS' if gate_ok else 'FAIL'}"
@@ -247,10 +248,10 @@ def scan_barrier(meta_path: str | Path, model: str = "uma-s-1p2", fast: bool = T
             out["dG_act_kcal"] = _qrrho_dg(geoms, i_react, i_ts, i_prod, q, s, model, frozen, T, prefix)
         except (ValueError,RuntimeError) as exc:
             out.update(thermochemistry_status='rejected',thermochemistry_error=str(exc))
-            Path(f'{prefix}.json').write_text(json.dumps(out,indent=2))
+            atomic_json(Path(f'{prefix}.json'), out)
             raise
         out["quantity"] = "cluster_scan_gap_with_qrrho_correction"
-        json.dump(out, open(f"{prefix}.json", "w"), indent=2)
+        atomic_json(Path(f"{prefix}.json"), out)
     return out
 
 

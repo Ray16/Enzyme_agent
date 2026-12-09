@@ -12,7 +12,7 @@ import string
 
 from enzyme_core.state_store import atomic_write_json
 from ..msa import valid_csv
-from ..scripts.build_step1_inputs import enzyme_chains, modeled_substrates, yaml_for
+from ..scripts.build_step1_inputs import chain_id_generator, enzyme_chains, modeled_substrates, yaml_for
 from .pose_analysis import analyze_outputs
 from .protocol import COFOLD_ARM_NAMES, DEFAULT_SAMPLES, DEFAULT_SEED, digest, file_hash
 
@@ -78,7 +78,7 @@ def prioritize_modeling_jobs(jobs):
     return ordered
 
 
-def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, seed=None):
+def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, seed=None, profile=None):
     """Only sequence/identity/MSA expansion is per member; no scientific replanning."""
     root = Path(run_dir)
     directory = Path(directory)
@@ -88,6 +88,7 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
     pending = []
     n_samples = int(samples if samples is not None else handoff.get("expected_predictions", DEFAULT_SAMPLES))
     run_seed = int(seed if seed is not None else handoff.get("seed", DEFAULT_SEED))
+    run_profile = str(profile if profile is not None else handoff.get("numerical_profile", "exact"))
     for family in handoff["families"]:
         protocol = handoff["protocols"][family["protocol_id"]]
         for member in family["members"]:
@@ -110,13 +111,15 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
                 for step, model in protocol["steps"].items():
                     chains = enzyme_chains(sequence, str(msa), model["enzyme_state"]["chains"])
                     text = yaml_for(chains, model["cofactors"], modeled_substrates(model))
-                    job_id = digest({"yaml": text, "msa_sha256": file_hash(msa), "samples": n_samples, "profile": "exact", "seed": run_seed})
+                    job_id = digest({"yaml": text, "msa_sha256": file_hash(msa), "samples": n_samples, "profile": run_profile, "seed": run_seed})
                     path = directory / (job_id + ".yaml")
                     if not path.exists():
-                        path.write_text(text)
+                        tmp_yaml = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+                        tmp_yaml.write_text(text)
+                        os.replace(tmp_yaml, path)
                     if path.read_text() != text:
                         raise ValueError("Existing rendered input changed")
-                    labels = iter(string.ascii_uppercase)
+                    labels = chain_id_generator()
                     entities = {}
                     for _ in chains:
                         next(labels)
@@ -146,6 +149,7 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
                         "sequence_sha256": hashlib.sha256(sequence.encode()).hexdigest(),
                         "expected_predictions": n_samples,
                         "seed": run_seed,
+                        "numerical_profile": run_profile,
                         "entities": entities,
                         "modeling_input": model,
                     })
@@ -230,6 +234,18 @@ def find_reusable(job, run, specification, *, reusable_index=None, analyzer=None
     analyze_fn = analyzer or analyze_outputs
     for resolved, saved, old in candidates:
         if resolved in self_paths:
+            continue
+        req_samples = int(job.get("expected_predictions", DEFAULT_SAMPLES))
+        old_samples = int(old.get("expected_predictions", DEFAULT_SAMPLES))
+        if old_samples < req_samples:
+            continue
+        req_profile = job.get("numerical_profile")
+        old_profile = (saved.get("receipt") or {}).get("numerical_profile") or old.get("numerical_profile")
+        if req_profile and old_profile and req_profile != old_profile:
+            continue
+        if job.get("msa_sha256") and old.get("msa_sha256") and job["msa_sha256"] != old["msa_sha256"]:
+            continue
+        if job.get("seed") is not None and old.get("seed") is not None and int(job["seed"]) != int(old["seed"]):
             continue
         if digest(old["modeling_input"]["geometry"]) != job_geom_digest:
             return {"status": "exact_coordinates_available_analysis_pending", "source": str(resolved), "saved": saved}

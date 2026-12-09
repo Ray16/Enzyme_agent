@@ -38,7 +38,11 @@ def prepare_members(handoff,legacy,directory,cache,fetch=None):
                     'enzyme_name':member['enzyme_name']}}
             except (ValueError,OSError,RuntimeError) as exc:errors.append({'accession':accession,'enzyme_name':member['enzyme_name'],'error':str(exc)})
         if fresh:
-            fasta=directory/'batch.fasta';fasta.write_text(''.join('>'+acc+'\n'+candidate['sequence']+'\n' for acc,candidate in fresh.items()))
+            import os
+            fasta=directory/'batch.fasta'
+            tmp_fasta=fasta.with_name(f'{fasta.name}.{os.getpid()}.tmp')
+            tmp_fasta.write_text(''.join('>'+acc+'\n'+candidate['sequence']+'\n' for acc,candidate in fresh.items()))
+            os.replace(tmp_fasta,fasta)
             alignments=prepare(fasta,directory/'msa',cache)
             for alignment in alignments:fresh[alignment['id']]['evidence']['msa_path']=alignment['csv']
             candidates.update(fresh);atomic_write_json(index_path,candidates)

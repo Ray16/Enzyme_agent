@@ -146,9 +146,6 @@ _REPEATABLE_READER_NAMES = frozenset({
     "read_evidence",
     "read_reasoning_section",
     "inspect_processivity_toolchain",
-    "check_cofold",
-    "check_sampling",
-    "check_barrier_calculation",
     "inspect_barrier_result",
 })
 

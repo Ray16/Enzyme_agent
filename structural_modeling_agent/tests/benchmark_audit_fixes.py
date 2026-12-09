@@ -382,7 +382,7 @@ def bench_orchestration_reuse_and_bloat() -> dict[str, dict]:
     ex_src = inspect.getsource(execute_job)
     bq_src = inspect.getsource(barrier_queue)
     results["executor_has_poll_timeout_and_liveness"] = {
-        "pass": ("deadline" in ex_src or "max_wait" in ex_src or "poll_timeout" in ex_src) and "check_owner" in ex_src.split("while receipt.get")[1][:600] if "while receipt.get" in ex_src else False,
+        "pass": ("deadline" in ex_src or "max_wait" in ex_src or "poll_timeout" in ex_src) and "check_owner" in ex_src.split("while receipt.get")[1][:1400] if "while receipt.get" in ex_src else False,
     }
     results["barrier_queue_caps_retries"] = {
         "pass": "max_retries" in bq_src or "retry_limit" in bq_src,

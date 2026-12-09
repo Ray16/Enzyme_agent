@@ -232,8 +232,8 @@ def validate_setup(record, sequence=None):
 def entity_map_for(chains, cofactors, substrates):
     """Mirror the renderer's chain allocation so prediction identity is checkable."""
     from rdkit import Chem
-    import string
-    ids = iter(string.ascii_uppercase)
+    from .scripts.build_step1_inputs import chain_id_generator
+    ids = chain_id_generator()
     entities = []
     for chain in chains:
         entities.append({"chain": next(ids), "kind": "protein", "sequence": chain["sequence"],

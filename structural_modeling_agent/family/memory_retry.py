@@ -30,7 +30,8 @@ def is_memory_failure(receipt):
                 stream.seek(max(0, log.stat().st_size - 262144))
                 text += stream.read().decode(errors='replace').lower()
     return any(value in text for value in ('cuda out of memory', 'cuda error: out of memory',
-                                          'ran out of memory, skipping batch', 'torch.outofmemoryerror'))
+                                          'ran out of memory, skipping batch', 'torch.outofmemoryerror',
+                                          'rc=-9', 'returncode=-9', 'sigkill'))
 
 
 def gpu_inventory(policy):
@@ -64,6 +65,8 @@ def record_failure(directory, receipt, policy):
             # Legacy receipts may lack memory measurements. Require an explicit
             # larger tier rather than silently repeating on the failed device.
             if not capacity:
+                if not receipt.get('host'):
+                    raise MemoryRetryPending('Cannot verify failed GPU capacity (missing host); memory retry remains pending')
                 previous_policy = dict(policy, execution_host=receipt['host'],
                     gpu_index=receipt.get('gpu'), allow_any_free_gpu=False)
                 previous_policy.pop('allowed_gpu_indices', None)
@@ -111,8 +114,9 @@ def retry_backend(directory, backend, owner_live, job=None):
             atomic_write_json(receipt_path, native)
             return backend
         outputs = native_receipt.parent / 'outputs'
-        if (len(list(outputs.rglob('*_model_*.pdb'))) == 50
-                and len(list(outputs.rglob('confidence_*_model_*.json'))) == 50):
+        expected_n = int((job or {}).get('expected_predictions', 50))
+        if (len(list(outputs.rglob('*_model_*.pdb'))) >= expected_n
+                and len(list(outputs.rglob('confidence_*_model_*.json'))) >= expected_n):
             state.update(status='coordinates_need_validation', saved_receipt=str(native_receipt))
             atomic_write_json(path, state)
             raise MemoryRetryPending('Full saved coordinates require producer validation before another cofold')

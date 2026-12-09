@@ -102,12 +102,44 @@ def execute_job(job, backend, directory, resource_attempt=0, *, owner_live_fn=No
 
     producer_state = Path(receipt.get("provider_state_dir", state_dir))
     live_receipt = producer_state / "backend_jobs" / job["id"] / "receipt.json"
+    poll_timeout = float(backend.get("resource_policy", {}).get("poll_timeout_seconds", 43200))
+    liveness_interval = float(backend.get("resource_policy", {}).get("liveness_check_interval_seconds", 60))
+    poll_start = time.monotonic()
+    poll_deadline = poll_start + poll_timeout
+    last_liveness_check = 0.0
     while receipt.get("status") in {"queued", "running", "unknown"}:
         if live_receipt.exists():
             receipt = {**json.loads(live_receipt.read_text()), "provider_state_dir": str(producer_state)}
         atomic_write_json(receipt_path, receipt)
         if receipt.get("status") not in {"queued", "running", "unknown"}:
             break
+        now = time.monotonic()
+        if now >= poll_deadline:
+            receipt = {
+                **receipt,
+                "status": "failed",
+                "error": f"Executor poll timeout after {poll_timeout:.0f}s without terminal receipt",
+            }
+            atomic_write_json(receipt_path, receipt)
+            break
+        if receipt.get("pid") and (now - last_liveness_check >= liveness_interval or last_liveness_check == 0.0):
+            last_liveness_check = now
+            try:
+                owner_alive = bool(check_owner(receipt))
+            except MemoryRetryPending:
+                owner_alive = True
+            if not owner_alive:
+                # Re-read live receipt once in case it transitioned to terminal right before exit
+                if live_receipt.exists():
+                    receipt = {**json.loads(live_receipt.read_text()), "provider_state_dir": str(producer_state)}
+                if receipt.get("status") in {"queued", "running", "unknown"}:
+                    receipt = {
+                        **receipt,
+                        "status": "failed",
+                        "error": "Native provider worker process died before writing a terminal receipt",
+                    }
+                    atomic_write_json(receipt_path, receipt)
+                break
         time.sleep(5)
 
     if (
@@ -143,6 +175,6 @@ def execute_job(job, backend, directory, resource_attempt=0, *, owner_live_fn=No
     if is_memory_failure(receipt):
         record_failure(directory, receipt, backend["resource_policy"])
         raise MemoryRetryPending("GPU memory exhausted; queued for a larger device")
-    if receipt.get("status") != "complete":
+    if receipt.get("status") not in {"complete", "existing_in_pool"}:
         raise RuntimeError(receipt.get("error") or str(receipt))
     return receipt

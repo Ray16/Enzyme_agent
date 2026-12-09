@@ -194,6 +194,15 @@ def enzyme_chains(sequence, msa, chain_specs):
     return chains
 
 
+def chain_id_generator():
+    """Yield mmCIF-safe chain IDs: A..Z, then AA..ZZ (702 distinct IDs)."""
+    for ch in string.ascii_uppercase:
+        yield ch
+    for first in string.ascii_uppercase:
+        for second in string.ascii_uppercase:
+            yield first + second
+
+
 def yaml_for(chains, cofactors, substrates, include_affinity=False):
     """Render enzyme chains, cofactors, and target components in Boltz YAML syntax."""
     def scalar(value):
@@ -201,7 +210,7 @@ def yaml_for(chains, cofactors, substrates, include_affinity=False):
         return json.dumps(str(value))
 
     lines = ["version: 1", "sequences:"]
-    ids = iter(string.ascii_uppercase)
+    ids = chain_id_generator()
     for chain in chains:
         chain_id = next(ids)
         lines += [

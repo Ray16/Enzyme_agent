@@ -5,6 +5,7 @@ each reaction/partition. xTB calls are serial, never two native pools per worker
 There is no fixed QM-charge Coulomb term in MM, hence no double counting.
 """
 import os
+import shutil
 import tempfile
 from pathlib import Path
 import numpy as np
@@ -40,3 +41,12 @@ class EmbeddedUMAXTB(EmbeddedDFTMM):
             external_charge_hardness=99,xtb_interface='standalone_documented_cli',
             potential=f'{self.model}+GFN2_embedding',method_validation='requires_reaction_specific_DFT_calibration')
         return ue+ee-ve,(uf+ef-vf if need_forces else None),mf
+
+    def close(self):
+        scratch=getattr(self,'scratch',None)
+        if scratch is not None:
+            shutil.rmtree(scratch,ignore_errors=True)
+            self.scratch=None
+
+    def __del__(self):
+        self.close()

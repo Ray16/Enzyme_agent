@@ -39,6 +39,8 @@ def complete(manifest):
 
 def run(path):
     path=Path(path).resolve();cfg=json.loads(path.read_text());root=path.parent;start=time.monotonic();active={};finished=set()
+    max_retries=int(cfg.get('max_retries',5))
+    retry_counts={};next_launch_at={}
     record=dict(pid=os.getpid(),host=socket.gethostname(),queue_sha256=sha256(path),started_at=time.time(),jobs={})
     atomic_json(root/'queue_status.json',record)
     while time.monotonic()-start<cfg.get('max_wall_seconds',21600):
@@ -53,16 +55,26 @@ def run(path):
                 preflight_failed=preflight is not None and preflight.exists() and json.loads(preflight.read_text()).get('passed') is False
                 contention=any(p.exists() and json.loads(p.read_text()).get('status')=='contention_stopped' for p in states)
                 # A lost atomic reservation or transient preflight refusal is
-                # retried without consuming a scientific task attempt.
+                # retried with bounded exponential backoff.
                 if preflight_failed:
                     record['jobs'][name]['status']='preflight_failed';finished.add(name)
                 elif contention or (proc.returncode!=0 and not any(s.exists() for s in states)):
-                    record['jobs'][name]['status']='preflight_or_reservation_retry'
+                    retry_counts[name]=retry_counts.get(name,0)+1
+                    record['jobs'][name]['retry_count']=retry_counts[name]
+                    if retry_counts[name]>=max_retries:
+                        record['jobs'][name]['status']='retry_limit_reached'
+                        finished.add(name)
+                    else:
+                        backoff=min(10*(2**(retry_counts[name]-1)),300)
+                        next_launch_at[name]=time.monotonic()+backoff
+                        record['jobs'][name]['status']='preflight_or_reservation_retry'
+                        record['jobs'][name]['backoff_seconds']=backoff
                 else:finished.add(name)
                 del active[name]
         for job in cfg['jobs']:
             name=job['id']
             if name in active or name in finished:continue
+            if time.monotonic()<next_launch_at.get(name,0.0):continue
             if any(not Path(f).exists() for f in job.get('required_inputs',[])):continue
             if not all(complete(f) for f in job.get('depends_on',[])):continue
             manifest=Path(job['manifest']);worker=json.loads(manifest.read_text())
@@ -71,7 +83,7 @@ def run(path):
             free=subprocess.run([cfg['gpu_reserve'],'list','--hosts',socket.gethostname()],text=True,capture_output=True,timeout=20)
             if free.returncode or f"{socket.gethostname()} {worker['gpu']}" not in free.stdout.splitlines():continue
             env=[v+'='+str(worker['threads']) for v in THREAD_VARS]
-            argv=[cfg['gpu_reserve'],'run',str(worker['gpu']),'--label',name,'--','taskset','-c',','.join(map(str,worker['cpus'])),'env',*env,cfg['python'],'-u','-m','enzyme_barrier.worker',str(manifest)]
+            argv=[cfg['gpu_reserve'],'run',str(worker['gpu']),'--label',name,'--','taskset','-c',','.join(map(str,worker['cpus'])),'env',*env,cfg['python'],'-u','-m','structural_modeling_agent.barrier.worker',str(manifest)]
             with (root/(name+'.queue.log')).open('a') as log:
                 proc=subprocess.Popen(argv,cwd=worker['cwd'],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             active[name]=proc;record['jobs'][name]=dict(pid=proc.pid,argv=argv,status='launched',manifest_sha256=sha256(manifest),started_at=time.time())
