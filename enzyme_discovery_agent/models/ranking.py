@@ -162,6 +162,17 @@ def _accommodation_facts_payload(data: dict) -> list[dict]:
             "target_mw": mw_t,
             "native_mw": mw_n,
             **({"native_to_target_mw_ratio": mw_ratio, "pocket_size_relation": pocket_rel} if mw_ratio is not None else {}),
+            "functional_group_similarity": c.get("functional_group_similarity"),
+            "tpsa_similarity": c.get("tpsa_similarity"),
+            "logP_similarity": c.get("logP_similarity"),
+            "volume_similarity": c.get("volume_similarity"),
+            "mw_accommodation": c.get("mw_accommodation"),
+            "volume_accommodation": c.get("volume_accommodation"),
+            "charge_ph8_target": c.get("charge_ph8_target"),
+            "charge_ph8_native": c.get("charge_ph8_native"),
+            "hbd_diff": c.get("hbd_diff"),
+            "hba_diff": c.get("hba_diff"),
+            "rotatable_bonds_diff": c.get("rotatable_bonds_diff"),
             "native_has_aromatic_target_lacks": native_has_aro_target_lacks,
             "target_has_aromatic_native_lacks": target_has_aro_native_lacks,
             "native_has_ring_target_lacks": native_has_ring_target_lacks,
@@ -259,7 +270,7 @@ def _priority_axes(data, *, evidence_tiebreak=True, fallback=None):
     for index, pair in enumerate((data.get('substrate_similarity') or {}).get('property_comparisons') or []):
         target = str(pair.get('target_smiles') or index)
         for metric in ('mw_similarity', 'volume_similarity', 'chain_length_similarity',
-                       'logP_similarity', 'tpsa_similarity'):
+                       'functional_group_similarity', 'logP_similarity', 'tpsa_similarity'):
             value = pair.get(metric)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= 1:
                 key = (target, metric)
@@ -271,8 +282,11 @@ def _priority_axes(data, *, evidence_tiebreak=True, fallback=None):
     return axes
 
 
+_BOTTLENECK_DOMINANCE_EPS = 0.05
+
+
 def _priority_fronts(rows):
-    """Noncompensatory fronts; unequal evidence coverage stays incomparable."""
+    """Noncompensatory epsilon-tolerant Pareto fronts; unequal coverage stays incomparable."""
     remaining = list(rows)
     front = 0
     while remaining:
@@ -280,8 +294,9 @@ def _priority_fronts(rows):
             first, second = left.get('bottleneck_fit'), right.get('bottleneck_fit')
             if (first is None) != (second is None):
                 return False
-            if first is not None and second is not None and first != second:
-                return first > second
+            if first is not None and second is not None:
+                if abs(first - second) > _BOTTLENECK_DOMINANCE_EPS:
+                    return first > second
             a, b = left['axes'], right['axes']
             return bool(a) and a.keys() == b.keys() and all(a[k] >= b[k] for k in a) and any(a[k] > b[k] for k in a)
 

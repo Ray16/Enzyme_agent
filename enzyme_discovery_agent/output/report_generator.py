@@ -104,6 +104,37 @@ def _looks_like_report(text: str, ranking: list[dict], min_hits: int = 4) -> boo
     return hits >= min_hits
 
 
+def _render_overflow_ranking_table(
+    ranking: list[dict],
+    acc_to_eval: dict[str, dict],
+    *,
+    start_rank: int = 31,
+) -> str:
+    """Deterministically render verified markdown rows for ranked candidates past ``start_rank``."""
+    tail = [r for r in (ranking or []) if isinstance(r, dict) and (r.get("rank") or 0) >= start_rank]
+    if not tail:
+        return ""
+    lines = [
+        f"\n\n## Additional Ranked Candidates (Ranks {start_rank}–{tail[-1].get('rank', start_rank)})\n",
+        "| Rank | Accession | Gene | Enzyme | Organism | EC | Tier | Fit | Evidence | Rationale |",
+        "|---:|---|---|---|---|---|---:|---:|---|---|",
+    ]
+    for r in tail:
+        acc = str(r.get("accession") or "")
+        ev = acc_to_eval.get(acc) or {}
+        d = ev.get("data", ev) if isinstance(ev, dict) else {}
+        gene = str(r.get("gene") or (d.get("gene_names") or [""])[0] or "-").replace("|", "/")
+        name = str(d.get("protein_name") or r.get("protein_name") or "-").replace("|", "/")[:80]
+        org = str(d.get("organism") or "-").replace("|", "/")[:45]
+        ecs = "; ".join(d.get("ec_numbers") or []) or "-"
+        tier = r.get("tier", "-")
+        fit = f"{r['substrate_fit']:.2f}" if isinstance(r.get("substrate_fit"), (int, float)) else "-"
+        ev_lvl = str(r.get("evidence_level") or "-")
+        rat = str(r.get("rationale") or "-").replace("|", "/").replace("\n", " ")[:140]
+        lines.append(f"| {r.get('rank')} | {acc} | {gene} | {name} | {org} | {ecs} | {tier} | {fit} | {ev_lvl} | {rat} |")
+    return "\n".join(lines) + "\n"
+
+
 def _write_deterministic_report(
     run_dir: Path,
     filename: str,
@@ -929,6 +960,11 @@ def generate_two_pass_report(
                 ranking=pass1_ranking,
             )
             return
+
+    if len(pass1_ranking) > top_n:
+        tail_md = _render_overflow_ranking_table(pass1_ranking, acc_to_eval, start_rank=top_n + 1)
+        if tail_md and "## Additional Ranked Candidates" not in report_text:
+            report_text = report_text.rstrip() + tail_md
 
     with open(run_file(run_dir, "report_confidence.md"), "w") as f:
         f.write(report_text)

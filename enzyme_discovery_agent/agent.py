@@ -1923,7 +1923,10 @@ class EnzymeAgent:
             # turn carries a focus call, let NO gate intercept it: the tool runs,
             # the decision persists to family_decisions.json, and the eval gates
             # fire on the NEXT turn with the stops already in place.
-            has_focus_call = any(_tc_name(tc) in {"set_family_focus", "plan_research_step", "conclude_research_review"} for tc in tool_calls)
+            has_focus_call = any(_tc_name(tc) in {
+                "set_family_focus", "plan_research_step",
+                "conclude_research_review", "interpret_research_outcome",
+            } for tc in tool_calls)
 
             # Deterministic pre-evaluation gates, all skipped on a focus-call turn
             # (see has_focus_call above) so the agent's set_family_focus tool runs

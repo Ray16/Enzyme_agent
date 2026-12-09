@@ -179,7 +179,7 @@ def _most_relevant_fold(interpro_ids: list[str], count_cache: dict[str, int]) ->
                 logger.debug("Member count failed for %s: %s", fid, e)
                 c = 0
             count_cache[fid] = c
-        if 1 < c < _LIST_PAGE_MAX and (best_count is None or c > best_count):
+        if 1 <= c < _LIST_PAGE_MAX and (best_count is None or c > best_count):
             best, best_count = fid, c
     return best
 

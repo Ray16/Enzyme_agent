@@ -55,16 +55,72 @@ def _openalex_auth_qs() -> str:
 # ---------------------------------------------------------------------------
 # Retrieval trace persistence & native relevance-order slicing
 # ---------------------------------------------------------------------------
+_RERANK_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in",
+    "into", "is", "it", "of", "on", "or", "that", "the", "to", "using", "with",
+})
+
+
+def _bm25_rerank_papers(query: str, papers: list[dict]) -> list[dict]:
+    """Deterministically rerank papers by lightweight BM25 over title (2x) + abstract.
+
+    Ties preserve native API order via original index.
+    """
+    q_tokens = [
+        t for t in re.findall(r"[a-z0-9]{2,}", (query or "").lower())
+        if t not in _RERANK_STOPWORDS
+    ]
+    if not q_tokens or len(papers) <= 1:
+        return list(papers)
+    import math
+    from collections import Counter
+
+    docs: list[tuple[Counter, int]] = []
+    df: Counter = Counter()
+    for p in papers:
+        title_toks = re.findall(r"[a-z0-9]{2,}", str(p.get("title") or "").lower())
+        abs_toks = re.findall(r"[a-z0-9]{2,}", str(p.get("abstract") or "").lower())
+        # Weight title terms 2x over abstract terms
+        tf = Counter(abs_toks)
+        for t in title_toks:
+            tf[t] += 2
+        doc_len = max(sum(tf.values()), 1)
+        docs.append((tf, doc_len))
+        for t in set(q_tokens):
+            if tf.get(t, 0) > 0:
+                df[t] += 1
+
+    n_docs = len(papers)
+    avgdl = sum(dl for _, dl in docs) / max(n_docs, 1)
+    k1, b = 1.5, 0.75
+    scored: list[tuple[float, int, dict]] = []
+    for idx, (p, (tf, dl)) in enumerate(zip(papers, docs)):
+        score = 0.0
+        for qt in set(q_tokens):
+            f = tf.get(qt, 0)
+            if f <= 0:
+                continue
+            idf = math.log((n_docs - df[qt] + 0.5) / (df[qt] + 0.5) + 1.0)
+            score += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
+        scored.append((score, idx, p))
+
+    # Only reorder if at least one paper matched query tokens
+    if any(s > 0.0 for s, _, _ in scored):
+        scored.sort(key=lambda item: (-item[0], item[1]))
+    return [p for _, _, p in scored]
+
+
 def _retain_retrieved_papers(
     query: str,
     papers: list[dict],
     max_results: int,
     run_dir: str | None = None,
 ) -> list[dict]:
-    """Slice ``papers`` to ``max_results`` in native relevance order and record the funnel."""
+    """Deterministically rerank ``papers`` against ``query``, slice to ``max_results``, and record the funnel."""
     if not papers:
         return []
-    result = papers[:max_results]
+    reranked = _bm25_rerank_papers(query, papers)
+    result = reranked[:max_results]
     if run_dir:
         from pathlib import Path
         import uuid

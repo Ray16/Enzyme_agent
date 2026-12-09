@@ -812,7 +812,7 @@ def survey_family_reactions(run_dir: Path | str, seed_accession: str = "",
         except Exception as e:  # noqa: BLE001
             logger.warning("Member count failed for %s: %s", fold_id, e)
             fold_size = 0
-        if fold_size <= 1:
+        if fold_size < 1:
             return {
                 "status": "partial",
                 "summary": f"InterPro {fold_id} has no surveyable reviewed members.",

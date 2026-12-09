@@ -747,21 +747,44 @@ _STERIC_AXES = ("mw_similarity", "chain_length_similarity", "volume_similarity")
 _CHEMICAL_AXES = ("functional_group_similarity", "tpsa_similarity", "logP_similarity")
 
 
+def _asymmetric_size_accommodation(target_val: float, native_val: float) -> float:
+    """Asymmetric steric accommodation in [0, 1].
+
+    A larger native pocket (native >= target) can host a smaller target more
+    readily than a smaller native pocket (native < target) can fit a bulkier
+    target without steric clash.
+    """
+    if target_val <= 0 or native_val <= 0:
+        return 0.0
+    if native_val >= target_val:
+        return round((target_val / native_val) ** 0.5, 3)
+    return round(native_val / target_val, 3)
+
+
 def whole_package_pair_fit(c: dict) -> float | None:
     """Physics-shaped fit in [0,1] for one (target → native) property comparison.
 
-    STERIC/SHAPE resemblance uses the WORST of the size axes, capped when the
-    native is aromatic/cyclic and the target is not; chemical resemblance uses
-    the AVERAGE of its axes. These are molecular descriptors, not measurements
-    of pocket size, binding or activity. The pair fit is the
-    worst of {steric, chemical}.  Aggregates ONE (target → native) property
-    comparison; the one-to-one pairing that produces those comparisons is shared
-    across promotion and ranking via ``substrate_fit.assign_one_to_one``.  None when
+    STERIC/SHAPE resemblance uses the WORST of the size axes (preferring
+    asymmetric pocket accommodation when present), capped when the native and
+    target disagree on aromaticity/cyclicity; chemical resemblance uses the
+    AVERAGE of its axes. These are molecular descriptors, not measurements of
+    pocket size, binding or activity. The pair fit is the worst of {steric,
+    chemical}.  Aggregates ONE (target → native) property comparison; the
+    one-to-one pairing that produces those comparisons is shared across
+    promotion and ranking via ``substrate_fit.assign_one_to_one``.  None when
     no axis resolved.
     """
     def valid(value):
         return isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value) and 0<=value<=1
-    steric = [c[k] for k in _STERIC_AXES if valid(c.get(k))]
+    steric = []
+    for asym_k, sym_k in (
+        ("mw_accommodation", "mw_similarity"),
+        ("volume_accommodation", "volume_similarity"),
+        ("chain_length_similarity", "chain_length_similarity"),
+    ):
+        val = c.get(asym_k) if valid(c.get(asym_k)) else c.get(sym_k)
+        if valid(val):
+            steric.append(val)
     chem = [c[k] for k in _CHEMICAL_AXES if valid(c.get(k))]
     parts = []
     if steric:
@@ -793,6 +816,7 @@ def compare_substrate_properties(
 
     mw_t, mw_n = t_props.molecular_weight, n_props.molecular_weight
     mw_sim = min(mw_t, mw_n) / max(mw_t, mw_n) if max(mw_t, mw_n) > 0 else 0.0
+    mw_accomm = _asymmetric_size_accommodation(mw_t, mw_n)
 
     cl_t, cl_n = t_props.longest_aliphatic_chain, n_props.longest_aliphatic_chain
     cl_diff = abs(cl_t - cl_n)
@@ -834,6 +858,11 @@ def compare_substrate_properties(
     vol_method_n = getattr(n_props, "molecular_volume_method", "unknown")
     vol_sim = (min(vol_t, vol_n) / max(vol_t, vol_n)
                if vol_method_t == vol_method_n == "3d_conformer" and max(vol_t, vol_n) > 0 else None)
+    vol_accomm = (
+        _asymmetric_size_accommodation(vol_t, vol_n)
+        if vol_method_t == vol_method_n == "3d_conformer" and max(vol_t, vol_n) > 0
+        else None
+    )
 
     hbd_diff = abs(t_props.num_hbd - n_props.num_hbd)
     hba_diff = abs(t_props.num_hba - n_props.num_hba)
@@ -856,9 +885,11 @@ def compare_substrate_properties(
         "mw_target": round(mw_t, 1),
         "mw_native": round(mw_n, 1),
         "mw_similarity": round(mw_sim, 3),
+        "mw_accommodation": mw_accomm,
         "volume_target": round(vol_t, 1),
         "volume_native": round(vol_n, 1),
         "volume_similarity": round(vol_sim, 3) if vol_sim is not None else None,
+        "volume_accommodation": vol_accomm,
         "volume_method_target": vol_method_t,
         "volume_method_native": vol_method_n,
         "chain_length_target": cl_t,
