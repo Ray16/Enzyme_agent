@@ -108,9 +108,10 @@ class TestMilestone2ReliabilityAndIO(unittest.TestCase):
         self.assertEqual(seen_backends[0], "gemini")
 
     def test_registry_mutating_tools_not_parallel_safe(self):
-        import enzyme_discovery_agent.bootstrap  # noqa: F401
+        from enzyme_discovery_agent.bootstrap import register_builtin_tools
         from enzyme_discovery_agent.tool_registry import _TOOLS
 
+        register_builtin_tools()
         self.assertFalse(_TOOLS["screen_candidates"]["parallel_safe"])
         self.assertFalse(_TOOLS["evaluate_candidate"]["parallel_safe"])
 

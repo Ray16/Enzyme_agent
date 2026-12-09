@@ -940,16 +940,30 @@ def _register_named_enzymes_from_fulltext(
         paper_records = json.loads((dest / "papers_enzymes.json").read_text())
     except FileNotFoundError:
         paper_records = []
-    # Persist each completed paper before starting the next bounded job. This
-    # keeps a quota failure from losing every earlier result in a large batch.
-    for meta in to_read:
-        # A pause or new instruction can arrive during a slow model call. Do
-        # not launch another paper extraction before the controller sees it.
+    # Extract independent papers in bounded parallel batches, then yield each
+    # completed (meta, obj) in deterministic order so persistence, steering, and
+    # quota stops stay safe and resumable without losing completed work.
+    batch_workers = max(1, int(getattr(config, "LLM_FANOUT_WORKERS", 4)))
+
+    def _iter_extracted(items: list[dict]):
         from enzyme_discovery_agent.steering import has_pending
-        if has_pending(run):
-            break
+        pos = 0
+        while pos < len(items):
+            if has_pending(run) or len(registered) >= remaining:
+                break
+            batch = items[pos:pos + batch_workers]
+            pos += len(batch)
+            if len(batch) > 1 and batch_workers > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(batch_workers, len(batch))) as pool:
+                    results = list(pool.map(_read_and_extract, batch))
+            else:
+                results = [_read_and_extract(m) for m in batch]
+            for pair in results:
+                yield pair
+
+    for meta, obj in _iter_extracted(to_read):
         stats["papers_processed"] += 1
-        meta, obj = _read_and_extract(meta)
         if len(registered) >= remaining:
             break
         if not obj:

@@ -34,9 +34,18 @@ _load_dotenv()
 # --- LLM ---
 ARGO_BASE_URL = os.environ.get("ARGO_BASE_URL", "https://apps-dev.inside.anl.gov/argoapi/v1")
 ARGO_API_KEY = os.environ.get("ARGO_API_KEY", os.environ.get("USER", "rzhu"))
-ARGO_MODEL = "argo:claude-5-sonnet"
+ARGO_MODEL = "argo:claude-5.5-sonnet"
 ARGO_HIGH_REASONING_OUTPUT_RESERVE = 24576
 ARGO_HIGH_REASONING_MIN_TIMEOUT = 300
+
+# --- Efficiency & Fidelity Controls ---
+# Lossless concurrency for independent LLM fan-out (e.g. multi-paper fulltext extraction).
+LLM_FANOUT_WORKERS = max(1, int(os.environ.get("ENZYME_AGENT_LLM_FANOUT_WORKERS", "4")))
+# Quality-sensitive context caps (disabled when FULL_FIDELITY_MODE=True).
+FULL_FIDELITY_MODE = os.environ.get("ENZYME_AGENT_FULL_FIDELITY", "0").strip().lower() in {"1", "true", "yes"}
+TARGET_REVIEW_MAX_FUNCTION_CHARS = int(os.environ.get("ENZYME_AGENT_REVIEW_MAX_FUNC_CHARS", "600"))
+TARGET_REVIEW_MAX_LIT_EVIDENCE_CHARS = int(os.environ.get("ENZYME_AGENT_REVIEW_MAX_LIT_CHARS", "800"))
+EC_TRIAGE_SUMMARY_TOP_K = int(os.environ.get("ENZYME_AGENT_EC_TRIAGE_TOP_K", "25"))
 
 # --- Fallback LLM backend (availability failover) ---
 # The agent speaks the OpenAI chat-completions protocol, so any OpenAI-compatible

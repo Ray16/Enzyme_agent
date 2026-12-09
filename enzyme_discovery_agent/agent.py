@@ -783,10 +783,11 @@ class EnzymeAgent:
         record_recovery_attempt(self.run_dir, action, status, result)
         self._log_event("discovery_recovery", {"iteration": iteration, **action, "status": status})
         self._model_turns_since_recovery = 0
+        compacted = compact_for_llm(result, action["tool"])
         messages.append({"role": "user", "content": (
             f"The controller gathered evidence for an unresolved task: {action['reason']}. "
             f"Tool: {action['tool']}; arguments: {json.dumps(action['args'])}. "
-            f"Retrieved result: {json.dumps(result, default=str)[:12000]}. "
+            f"Retrieved result: {json.dumps(compacted, default=str)[:12000]}. "
             "Use the retrieved evidence to resolve identifiers, screen candidates or reassess the hypothesis. "
             "Do not treat the hypothesis itself as evidence."
         )})

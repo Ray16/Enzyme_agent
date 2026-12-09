@@ -80,12 +80,17 @@ def build_design_spec(
         "cutoff_A": float(cutoff_A),
         "candidates": [cand],
     }
-    if coarse_samples is not None:
-        if type(coarse_samples) is not int or coarse_samples < 1 or coarse_samples > int(n_samples):
+    import os as _os
+    full_fidelity = _os.environ.get("ENZYME_AGENT_FULL_FIDELITY", "0").strip().lower() in {"1", "true", "yes"}
+    effective_coarse = coarse_samples
+    if effective_coarse is None and not full_fidelity and int(n_samples) >= 5:
+        effective_coarse = 1
+    if effective_coarse is not None and effective_coarse != 0:
+        if type(effective_coarse) is not int or effective_coarse < 1 or effective_coarse > int(n_samples):
             raise ValueError("coarse_samples must be an integer in [1, n_samples]")
         spec["stage_plan"] = {
             "active_stage": 1,
-            "coarse_samples": coarse_samples,
+            "coarse_samples": effective_coarse,
             "confirm_samples": int(n_samples),
         }
     return spec

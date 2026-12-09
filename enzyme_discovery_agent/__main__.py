@@ -68,10 +68,10 @@ def main():
     parser.add_argument("--output-dir", type=str, default=None, help="Base directory for run outputs")
     parser.add_argument("--max-iterations", type=int, default=config.MAX_ITERATIONS,
                         help="Legacy turn-planning hint; discovery continues beyond this count")
-    parser.add_argument("--token-budget", type=int, default=200000,
-                        help="LLM token allowance for this invocation, including internal calls (default 200000)")
-    parser.add_argument("--runtime-budget-seconds", type=float, default=3600,
-                        help="Elapsed-time allowance for this invocation (default 3600 seconds)")
+    parser.add_argument("--token-budget", type=int, default=3_000_000,
+                        help="LLM token allowance for this invocation, including internal calls (default 3000000)")
+    parser.add_argument("--runtime-budget-seconds", type=float, default=7200,
+                        help="Elapsed-time allowance for this invocation (default 7200 seconds / 2h)")
     parser.add_argument("--llm-timeout", type=int, default=120, help="Timeout in seconds per LLM API call")
     parser.add_argument("--target-profile", type=str, default=None,
                         help=("Path to a JSON target profile with generic evidence requirements and "

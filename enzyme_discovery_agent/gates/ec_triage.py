@@ -620,6 +620,16 @@ class ECTriageGate:
                    f"{len(eval_lines)} total supported evaluations")
         logger.info(summary)
 
+        sorted_lines = sorted(eval_lines)
+        full_fidelity = bool(getattr(config, "FULL_FIDELITY_MODE", False))
+        top_k = int(getattr(config, "EC_TRIAGE_SUMMARY_TOP_K", 25))
+        if not full_fidelity and top_k > 0 and len(sorted_lines) > top_k:
+            shown_lines = sorted_lines[:top_k] + [
+                f"  ... (+{len(sorted_lines) - top_k} additional evaluated candidates in candidate_registry.json)"
+            ]
+        else:
+            shown_lines = sorted_lines
+
         new_messages = [
             {
                 "role": "assistant",
@@ -637,7 +647,7 @@ class ECTriageGate:
                     f"These records do not imply complete literature, structural modeling, "
                     f"or demonstrated target activity. Inspect the evidence and gaps for each candidate.\n\n"
                     f"Evaluated candidates:\n"
-                    + "\n".join(sorted(eval_lines))
+                    + "\n".join(shown_lines)
                     + "\n\nUpdate candidate priorities from this evaluation batch. "
                     "Expand the most promising evaluated leads, then evaluate new "
                     "candidates as discovery continues. Avoid repeating completed "

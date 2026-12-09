@@ -2,6 +2,7 @@
 from enzyme_discovery_agent.models.candidate_evidence import candidate_record
 import hashlib
 import json
+import re
 from pathlib import Path
 import uuid
 from datetime import datetime, timezone
@@ -153,9 +154,54 @@ def _compact_mechanism_evidence(evidence, reaction_text=''):
     return out
 
 
+_MECH_SENTENCE_RE = re.compile(
+    r"\b(?:catalyz|substrat|ligat|hydrol|active\s+site|cofactor|atp|adp|amp|"
+    r"kcat|km|selectiv|specific|mechanism|bond|reaction|acyl|amine|ester|amide|"
+    r"transfer|cleav|synthet|product|assay)\w*",
+    re.IGNORECASE,
+)
+
+
+def _prioritize_and_cap_text(text: str, max_chars: int) -> str:
+    """Cap prose to ``max_chars`` while prioritizing catalytic/mechanistic sentences."""
+    if not text or max_chars <= 0 or len(text) <= max_chars:
+        return text
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    if len(sentences) <= 1:
+        return text[: max_chars - 3].rstrip() + "..."
+    priority = [s for s in sentences if _MECH_SENTENCE_RE.search(s)]
+    other = [s for s in sentences if not _MECH_SENTENCE_RE.search(s)]
+    out: list[str] = []
+    used = 0
+    for s in priority + other:
+        sep = 1 if out else 0
+        if used + sep + len(s) <= max_chars:
+            out.append(s)
+            used += sep + len(s)
+        elif not out:
+            out.append(s[: max_chars - 3].rstrip() + "...")
+            break
+    return " ".join(out)
+
+
 def compact_record(record):
+    from enzyme_discovery_agent import config as _cfg
     data=dict(record);sequence=data.pop('sequence',None)
     if sequence:data['sequence_sha256']=hashlib.sha256(sequence.encode()).hexdigest()
+    full_fidelity = bool(getattr(_cfg, "FULL_FIDELITY_MODE", False))
+    if not full_fidelity:
+        func_cap = int(getattr(_cfg, "TARGET_REVIEW_MAX_FUNCTION_CHARS", 600))
+        lit_cap = int(getattr(_cfg, "TARGET_REVIEW_MAX_LIT_EVIDENCE_CHARS", 800))
+        if func_cap > 0 and isinstance(data.get("function_comments"), list):
+            joined = " ".join(str(x) for x in data["function_comments"] if x)
+            if len(joined) > func_cap:
+                data["function_comments"] = [_prioritize_and_cap_text(joined, func_cap)]
+        if lit_cap > 0 and isinstance(data.get("literature_evidence"), dict):
+            lit_ev = dict(data["literature_evidence"])
+            for k in ("evidence_quote", "summary", "reaction_description", "notes"):
+                if isinstance(lit_ev.get(k), str) and len(lit_ev[k]) > lit_cap:
+                    lit_ev[k] = _prioritize_and_cap_text(lit_ev[k], lit_cap)
+            data["literature_evidence"] = lit_ev
     similarity=data.pop('substrate_similarity',None) or {}
     if similarity:
         from enzyme_discovery_agent.models.ranking import _accommodation_facts_payload

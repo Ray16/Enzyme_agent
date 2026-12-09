@@ -812,10 +812,25 @@ class LLMClient:
                         or (backend.name == "argo" and backend.model == config.ARGO_MODEL)):
                     choices = getattr(response, "choices", [])
                     message = getattr(choices[0], "message", None) if choices else None
-                    if (not choices or getattr(choices[0], "finish_reason", None) == "length"
+                    finish_reason = getattr(choices[0], "finish_reason", None) if choices else None
+                    if (not choices or finish_reason == "length"
                             or not (getattr(message, "content", None) or getattr(message, "tool_calls", None))):
                         # Account for consumed tokens, but never use truncated evidence.
                         self._account_response(response, backend, "discarded_truncated_response")
+                        if finish_reason == "length" and attempt < max_retries - 1:
+                            profile = (getattr(self, "model_profiles", None) or {}).get(backend.model, {})
+                            cap = int(profile.get("output_token_limit") or 32768)
+                            cur = int(kwargs.get("max_tokens") or max_tokens or 8192)
+                            bumped = min(max(cur * 2, cur + 4096), cap)
+                            if bumped > cur:
+                                kwargs["max_tokens"] = bumped
+                                max_tokens = bumped
+                                logger.warning(
+                                    "Backend '%s' truncated at max_tokens=%d; retrying with max_tokens=%d (attempt %d/%d)",
+                                    backend.name, cur, bumped, attempt + 2, max_retries,
+                                )
+                                attempt += 1
+                                continue
                         self._backend_failures[self._backend_label(backend)] = f"{backend.name} response truncated or empty"
                         return None
                 if self._is_provider_block(response):
@@ -830,6 +845,23 @@ class LLMClient:
                     return None
             except Exception as e:  # noqa: BLE001 - normalize provider errors to failover
                 status = getattr(e, "status_code", None)
+                if status == 402:
+                    # Billing / prepayment credits depleted: permanent for the entire
+                    # provider (every model sharing backend.name). Fail fast instead of
+                    # retrying 3x across every sibling model in the cascade.
+                    with self._backend_state_lock:
+                        reset_at = time.time() + 3600
+                        for b in getattr(self, "backends", [backend]):
+                            if getattr(b, "name", None) == backend.name:
+                                bkey = self._backend_label(b)
+                                self._daily_exhausted[bkey] = {"reset_at": reset_at, "reason": "billing_exhausted_402"}
+                                self._backend_failures[bkey] = "provider billing/credits exhausted (HTTP 402)"
+                        self._persist_cascade()
+                    logger.warning(
+                        "Provider '%s' returned HTTP 402 (credits depleted); failing fast across all '%s' models",
+                        backend.name, backend.name,
+                    )
+                    return None
                 if backend.name == "groq" and status == 429:
                     from enzyme_discovery_agent.models.groq_limits import quota_failure
                     failure = quota_failure(e)

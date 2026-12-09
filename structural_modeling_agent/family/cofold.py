@@ -75,6 +75,10 @@ def execute_job(job, backend, directory, resource_attempt=0):
     return _execute_job(job, backend, directory, resource_attempt=resource_attempt, owner_live_fn=provider_owner_live)
 
 
+DEFAULT_COARSE_TRIAGE_SAMPLES = max(1, int(os.environ.get("ENZYME_AGENT_COARSE_TRIAGE_SAMPLES", "12")))
+ENABLE_COARSE_TRIAGE = os.environ.get("ENZYME_AGENT_FULL_FIDELITY", "0").strip().lower() not in {"1", "true", "yes"}
+
+
 def triage_passed(analysis, *, min_near_attack_fraction=0.05, min_iptm=0.5, min_plddt=0.5):
     """Return True when a coarse-triage (e.g., 10-15 pose) Step-1 ensemble justifies full 50-pose expansion."""
     geom = (analysis or {}).get("geometry") or {}
