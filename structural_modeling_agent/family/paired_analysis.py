@@ -328,7 +328,7 @@ def step2_spread_figure(rows, step2_distances, highlight=None, min_angle=148.0, 
               Line2D([0], [0], marker='o', color='none', markerfacecolor='0.5', markeredgecolor='none',
                      alpha=0.5, markersize=6, label='individual pose'),
               Line2D([0], [0], marker='*', color='none', markerfacecolor='#111111', markeredgecolor='k',
-                     markersize=15, label='AS9 benchmark (engineered)'),
+                     markersize=15, label='reference benchmark'),
               Line2D([0], [0], color='crimson', ls='--', lw=1.4, label='4 Å attack threshold')]
     ax.legend(handles=legend, loc='lower left', fontsize=9.5, framealpha=0.95, edgecolor='0.8')
     ax.set_title('Candidate ranking — step-1 activation (x) vs step-2 reach distribution (y)',
@@ -343,14 +343,14 @@ def write_paired_analysis(summaries, labels, directory):
     rows = paired_rows(summaries, labels, directory)
     if not rows:
         return
-    path = directory / 'both_steps_summary.csv';temporary = path.with_suffix('.tmp')
+    path = directory / 'both_steps_summary.csv';temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')
     with temporary.open('w') as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
     os.replace(temporary, path)
     for name, limit in [('both_steps_comparison', 24), ('both_steps_all_candidates', len(rows))]:
         fig = paired_figure(rows, limit)
         for extension in ['png', 'svg']:
-            path = directory / (name + '.' + extension);temporary = path.with_name(name + '.tmp.' + extension)
+            path = directory / (name + '.' + extension);temporary = path.with_name(f'{name}.{os.getpid()}.tmp.{extension}')
             fig.savefig(temporary, dpi=180);os.replace(temporary, path)
         plt.close(fig)
     import re

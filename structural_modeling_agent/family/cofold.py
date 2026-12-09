@@ -75,6 +75,34 @@ def execute_job(job, backend, directory, resource_attempt=0):
     return _execute_job(job, backend, directory, resource_attempt=resource_attempt, owner_live_fn=provider_owner_live)
 
 
+def step1_gate_reason(out_dir, accession):
+    """Return a non-empty failure reason if completed Step-1 cofold for accession failed viability."""
+    out_dir = Path(out_dir)
+    for complete in sorted((out_dir / "jobs").glob("*/complete.json")):
+        try:
+            payload = json.loads(complete.read_text())
+        except (OSError, ValueError):
+            continue
+        job = payload.get("job") or {}
+        if job.get("accession") != accession or int(job.get("step") or 0) != 1:
+            continue
+        analysis = payload.get("analysis") or {}
+        geom = analysis.get("geometry") or {}
+        holo = analysis.get("holo_seating") or {}
+        if analysis.get("identity_pass_poses") == 0:
+            return "Step-1 failed identity checks (0 identity-passing poses)"
+        valid_poses = geom.get("valid_poses", analysis.get("valid_poses"))
+        if valid_poses is not None and int(valid_poses) == 0:
+            return "Step-1 has 0 clash-free, identity-passing poses"
+        if holo.get("status") == "warning_seating_artifact":
+            return "Step-1 failed holo cofactor/metal seating (warning_seating_artifact)"
+        naf = geom.get("near_attack_fraction")
+        if naf is not None and float(naf) <= 0.0:
+            return "Step-1 has 0% near-attack population (near_attack_fraction == 0)"
+        return None
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
@@ -322,6 +350,15 @@ def main(argv=None):
                             {"status": "waiting_for_exact_existing_system", "discovery_run_id": args.run.name, "job": job["id"]},
                         )
                         continue
+                    if int(job.get("step") or 0) > 1 and specification.get("gate_step2_on_step1", True):
+                        gate_reason = step1_gate_reason(args.out, job["accession"])
+                        if gate_reason:
+                            atomic_write_json(
+                                folder / "gated_out.json",
+                                {"status": "gated_out_by_step1", "reason": gate_reason, "job": job},
+                            )
+                            seen.add(job["id"])
+                            continue
                     receipt = execute_job(job, json.loads(args.backend.read_text()), folder)
                     if receipt.get("status") == "existing_in_pool":
                         atomic_write_json(folder / "reuse_pending_analysis.json", {**receipt, "job": job})

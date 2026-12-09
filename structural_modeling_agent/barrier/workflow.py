@@ -103,6 +103,21 @@ def _settings(method,mode,settings):
     return values
 
 
+def check_preparation_gate(preparation, setup_review):
+    """Block barrier planning on failed physical checks or unresolved PROPKA active-site flags."""
+    status = preparation.get('status')
+    if status == 'parameterized_PHYSICAL_CHECK_FAILED_review':
+        raise ValueError('Barrier preparation failed physical validation; resolve before planning barrier')
+    prot = preparation.get('protonation_audit')
+    if isinstance(prot, dict) and prot.get('verdict') in {'protonation_REVIEW_REQUIRED', 'protonation_audit_FAILED'}:
+        resolution = (setup_review or {}).get('protonation_discrepancy_resolution')
+        if not isinstance(resolution, str) or not resolution.strip():
+            raise ValueError(
+                f"Preparation protonation audit returned {prot.get('verdict')!r}; "
+                "provide setup_review.protonation_discrepancy_resolution before planning barrier"
+            )
+
+
 def plan(agent,args):
     accession=args['accession'];records=studies(agent,accession)
     identity=_candidate_identity(agent,accession)
@@ -124,6 +139,7 @@ def plan(agent,args):
     if not isinstance(sources,list) or not sources:raise ValueError('Hashed setup-review sources required')
     source_files={s['path']:s['sha256'] for s in sources};_verify_files(source_files,agent._authorized_evidence)
     prep_path=agent._authorized_evidence(args['preparation_path']);preparation=json.loads(prep_path.read_text())
+    check_preparation_gate(preparation,review)
     if preparation.get('status')!='inputs_prepared_requires_chemical_review':raise ValueError('Preparation is not complete')
     mode=preparation['mode'];settings=_settings(args['method'],mode,args['settings'])
     inputs={**preparation.get('input_sha256',{}),**preparation.get('output_sha256',{})}

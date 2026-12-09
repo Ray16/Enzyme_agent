@@ -139,6 +139,34 @@ def _accept_outputs(record: dict[str, Any], reply: dict[str, Any]) -> None:
     }
 
 
+def check_preparation_gate(candidate_state: dict, *, objective: str | None = None, preparation_study_id: str | None = None) -> None:
+    """Enforce that declared molecular preparation studies passed before submitting sampling compute."""
+    studies = candidate_state.get("preparation_studies") or {}
+    if preparation_study_id is not None:
+        study = studies.get(preparation_study_id)
+        if not study:
+            raise ValueError(f"Unknown preparation_study_id {preparation_study_id!r}")
+        st = (study.get("assessment") or {}).get("status") or study.get("status")
+        if st not in {"ready_for_sampling", "passed", "complete", "validated"}:
+            raise ValueError(f"Preparation study {preparation_study_id!r} has status {st!r}; resolve before sampling")
+        return
+    if not studies:
+        if objective == "prepare_sampling":
+            raise ValueError("No completed preparation study recorded; complete preparation before submitting sampling")
+        return
+    statuses = [
+        (s.get("assessment") or {}).get("status") or s.get("status")
+        for s in studies.values()
+        if isinstance(s, dict)
+    ]
+    passing = {"ready_for_sampling", "passed", "complete", "validated"}
+    if not any(st in passing for st in statuses):
+        raise ValueError(
+            f"No passing preparation study recorded (observed statuses: {statuses}); "
+            "complete and validate preparation before submitting sampling"
+        )
+
+
 def submit_sampling(agent, args: dict[str, Any]) -> dict[str, Any]:
     """Validate a reviewed sampling setup and submit one bounded job through the reservation backend."""
     accession = args["accession"]
@@ -164,6 +192,12 @@ def submit_sampling(agent, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"Sampling setup {setup_id!r} has status {setup_status!r}; "
             "resolve pending setup decisions before submitting compute"
+        )
+    if candidate_state.get("preparation_studies") or args.get("preparation_study_id"):
+        check_preparation_gate(
+            candidate_state,
+            objective=agent.task.get("objective"),
+            preparation_study_id=args.get("preparation_study_id"),
         )
 
     engine = args["engine"]

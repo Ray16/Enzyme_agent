@@ -201,7 +201,7 @@ def _summarize_holo_seating(poses):
 def _analyze_single_prediction(args):
     """Validate identity and compute attack geometry for one prediction file."""
     (prediction, sequence_sha256, expected_protein_copies, entities, ccd_atoms,
-     ligand_atom_maps, center_ref, leaving_ref, donor_refs, pocket_protocol) = args
+     ligand_atom_maps, site_pairs, donor_refs, pocket_protocol) = args
     import numpy as np
 
     path = Path(prediction["path"])
@@ -246,11 +246,16 @@ def _analyze_single_prediction(args):
             raise ValueError("Missing/ambiguous reaction atom " + str(ref))
         return matches[0]
 
-    center = coordinate(center_ref)
-    leaving_xyz = coordinate(leaving_ref)
     donors = [(ref, coordinate(ref)) for ref in donor_refs]
-    ref, donor = min(donors, key=lambda pair: np.linalg.norm(pair[1] - center))
-    distance = float(np.linalg.norm(donor - center))
+    best_site = None
+    for center_ref, leaving_ref in site_pairs:
+        center = coordinate(center_ref)
+        leaving_xyz = coordinate(leaving_ref)
+        ref, donor = min(donors, key=lambda pair: np.linalg.norm(pair[1] - center))
+        distance = float(np.linalg.norm(donor - center))
+        if best_site is None or distance < best_site[0]:
+            best_site = (distance, center_ref, leaving_ref, center, leaving_xyz, ref, donor)
+    distance, center_ref, leaving_ref, center, leaving_xyz, ref, donor = best_site
     angle = _angle(donor, center, leaving_xyz)
     pose = {
         "path": str(path),
@@ -259,6 +264,8 @@ def _analyze_single_prediction(args):
         "angle_deg": angle,
         "identity_issues": issues,
         "nucleophile": ref,
+        "active_site_chain": center_ref[0],
+        "n_evaluated_sites": len(site_pairs),
         **_holo_seating_metrics(atoms, by_chain, entities),
         **_pose_clash_metrics(atoms, by_chain, entities, ligand_atom_maps, distance),
         **_load_pose_confidence(path),
@@ -293,7 +300,7 @@ def analyze_outputs(job, receipt, *, max_workers=None):
     def references(participant):
         spec = geometry[participant]
         if spec["kind"] == "cofactor":
-            return [(entities[spec["ccd"]][0], spec["atom"])]
+            return [(ch, spec["atom"]) for ch in entities[spec["ccd"]]]
         chain_entry = entities[spec["role"]]
         chains_for_role = chain_entry if isinstance(chain_entry, list) else [chain_entry]
         refs = []
@@ -304,8 +311,9 @@ def analyze_outputs(job, receipt, *, max_workers=None):
 
     centers = references("electrophile")
     leaving = references("leaving_group")
-    if len(centers) != 1 or len(leaving) != 1:
+    if not centers or len(centers) != len(leaving):
         raise ValueError("Reaction center is ambiguous")
+    site_pairs = list(zip(centers, leaving))
     donor_refs = references("nucleophile")
     expected_protein_copies = len(job["modeling_input"]["enzyme_state"]["chains"])
     ligand_atom_maps = source.get("ligand_atom_maps", {})
@@ -313,7 +321,7 @@ def analyze_outputs(job, receipt, *, max_workers=None):
     tasks = [
         (
             prediction, job["sequence_sha256"], expected_protein_copies, entities,
-            ccd_atoms, ligand_atom_maps, centers[0], leaving[0], donor_refs, pocket_protocol,
+            ccd_atoms, ligand_atom_maps, site_pairs, donor_refs, pocket_protocol,
         )
         for prediction in predictions
     ]

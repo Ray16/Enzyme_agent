@@ -36,7 +36,10 @@ def build_context(agent):
             else PREPARATION_PROMPT
             if objective == "prepare_sampling"
             else (
-                compact_system_prompt()
+                (
+                    compact_system_prompt()
+                    + ("\n\n" + BARRIER_GUIDANCE if agent.task.get("workflow_mode") == "production_cofold" else "")
+                )
                 if agent.task.get("progressive_tool_disclosure", True)
                 else SYSTEM_PROMPT + BARRIER_GUIDANCE
             )
