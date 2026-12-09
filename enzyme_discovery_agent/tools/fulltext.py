@@ -82,9 +82,15 @@ def _jats_to_text(xml_bytes: bytes) -> str:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError:
         return ""
-    body = root.find(".//body")
-    node = body if body is not None else root
-    return re.sub(r"\s+", " ", " ".join(node.itertext())).strip()
+    sections = []
+    for xpath in (".//abstract", ".//body", ".//back"):
+        for node in root.findall(xpath):
+            part = re.sub(r"\s+", " ", " ".join(node.itertext())).strip()
+            if part:
+                sections.append(part)
+    if sections:
+        return "\n\n".join(sections)
+    return re.sub(r"\s+", " ", " ".join(root.itertext())).strip()
 
 
 def _pdf_to_text(pdf_bytes: bytes) -> str:
@@ -410,8 +416,11 @@ def fetch_full_text(query: str, run_dir: str | None = None,
     }
 
 
+_REFSEQ_PREFIX_RE = re.compile(r"^(?:WP|NP|YP|XP|AP|ZP)_", re.IGNORECASE)
+
+
 def _resolve_embl_accession(acc: str, cap: int = 50) -> list[str]:
-    """Deterministically map an EMBL/GenBank accession to UniProt accessions.
+    """Deterministically map an EMBL/GenBank or RefSeq accession to UniProt accessions.
 
     Skips genome-scale deposits (hundreds of proteins) that would flood the
     registry, keeping cluster-scale deposits (tens) where the relevant enzyme
@@ -419,21 +428,44 @@ def _resolve_embl_accession(acc: str, cap: int = 50) -> list[str]:
     (tens of proteins), so it must not be truncated to the resolver's default
     10, which could drop the target enzyme sitting deeper in the cluster.
     """
-    params = {"query": f"xref:embl-{acc}", "format": "json",
-              "size": str(cap + 1), "fields": "accession"}
-    url = "https://rest.uniprot.org/uniprotkb/search?" + urllib.parse.urlencode(params)
-    try:
-        raw = request_with_retry(
-            urllib.request.Request(url, headers={"Accept": "application/json"}),
-            timeout=20,
-        )
-        results = json.loads(raw.decode()).get("results", [])
-    except Exception as e:
-        logger.warning("EMBL xref resolve UNAVAILABLE for %s: %s", acc, e)
-        raise LookupUnavailable(str(e)) from e
-    if len(results) > cap:  # genome-scale deposit — too noisy to register
+    acc_clean = str(acc or "").strip()
+    if not acc_clean:
         return []
-    return [r.get("primaryAccession") for r in results if r.get("primaryAccession")]
+    is_refseq = bool(_REFSEQ_PREFIX_RE.match(acc_clean))
+    queries = (
+        [f"xref:refseq-{acc_clean}", f"xref:embl-{acc_clean}"]
+        if is_refseq
+        else [f"xref:embl-{acc_clean}", f"xref:refseq-{acc_clean}"]
+    )
+    if "." in acc_clean:
+        base = acc_clean.split(".", 1)[0]
+        queries.append(f"xref:refseq-{base}" if is_refseq else f"xref:embl-{base}")
+
+    last_err: Exception | None = None
+    any_succeeded = False
+    for q in queries:
+        params = {"query": q, "format": "json",
+                  "size": str(cap + 1), "fields": "accession"}
+        url = "https://rest.uniprot.org/uniprotkb/search?" + urllib.parse.urlencode(params)
+        try:
+            raw = request_with_retry(
+                urllib.request.Request(url, headers={"Accept": "application/json"}),
+                timeout=20,
+            )
+            results = json.loads(raw.decode()).get("results", [])
+            any_succeeded = True
+        except Exception as e:
+            logger.warning("Xref resolve UNAVAILABLE for %s (%s): %s", acc_clean, q, e)
+            last_err = e
+            continue
+        if len(results) > cap:  # genome-scale deposit — too noisy to register
+            return []
+        accs = [r.get("primaryAccession") for r in results if r.get("primaryAccession")]
+        if accs:
+            return accs
+    if not any_succeeded and last_err is not None:
+        raise LookupUnavailable(str(last_err)) from last_err
+    return []
 
 
 # A gene symbol: one letter then alphanumerics/-/_.  Multi-word protein names
@@ -501,8 +533,21 @@ def _entry_gene_names(entry: dict) -> list[str]:
 
 
 def _entry_ecs(entry: dict) -> list[str]:
-    rec = (entry.get("proteinDescription") or {}).get("recommendedName") or {}
-    return [e.get("value") for e in rec.get("ecNumbers", []) or [] if e.get("value")]
+    pd = entry.get("proteinDescription") or {}
+    ecs: list[str] = []
+    seen: set[str] = set()
+    sources = [pd.get("recommendedName") or {}]
+    sources.extend(pd.get("submissionNames") or [])
+    sources.extend(pd.get("alternativeNames") or [])
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for e in src.get("ecNumbers", []) or []:
+            val = e.get("value") if isinstance(e, dict) else None
+            if val and val not in seen:
+                seen.add(val)
+                ecs.append(val)
+    return ecs
 
 
 # Generic words that carry no functional signal, so they must not make two

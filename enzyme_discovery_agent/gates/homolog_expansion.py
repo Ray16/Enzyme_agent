@@ -94,5 +94,6 @@ class HomologExpansionGate:
         return GateResult(
             intercept=True,
             new_messages=[{"role": "user", "content": advisory}],
+            state_updates={"homolog_expansion_done": True},
             log_message=f"Expansion opportunity surfaced: {len(seeds)} seed(s)",
         )

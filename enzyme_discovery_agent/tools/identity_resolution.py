@@ -197,7 +197,12 @@ def resolve_literature_lead(lead_id, source_paths=None, run_dir=None):
                     record = reply.get("data") or {}
                     if reply.get("status") != "success":
                         raise LookupUnavailable(reply.get("summary") or "Deposited sequence unavailable")
-                    if record.get("accession") != identifier:
+                    rec_acc = str(record.get("accession") or "").strip()
+                    same_acc = (
+                        rec_acc == identifier
+                        or ("." not in identifier and rec_acc.split(".", 1)[0] == identifier)
+                    )
+                    if not same_acc:
                         raise LookupUnavailable("Deposited identifier or version changed; inspect the current record")
                     entries = [{"primaryAccession": identifier, "sequence": {"value": record.get("sequence", "")},
                                 "entryType": "NCBI Protein", "organism": {"scientificName": record.get("organism", "")},

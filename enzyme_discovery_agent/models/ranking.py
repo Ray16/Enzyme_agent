@@ -136,6 +136,22 @@ def _accommodation_facts_payload(data: dict) -> list[dict]:
             "smaller_native_envelope" if mw_ratio is not None and mw_ratio <= 0.70 else
             "comparable_envelope" if mw_ratio is not None else None
         )
+        t_aro = c.get("target_is_aromatic")
+        n_aro = c.get("native_is_aromatic")
+        t_cyc = c.get("target_is_cyclic")
+        n_cyc = c.get("native_is_cyclic")
+        if t_aro is not None and n_aro is not None:
+            native_has_aro_target_lacks = bool(n_aro and not t_aro)
+            target_has_aro_native_lacks = bool(t_aro and not n_aro)
+        else:
+            native_has_aro_target_lacks = c.get("aromaticity_match") is False
+            target_has_aro_native_lacks = False
+        if t_cyc is not None and n_cyc is not None:
+            native_has_ring_target_lacks = bool(n_cyc and not t_cyc)
+            target_has_ring_native_lacks = bool(t_cyc and not n_cyc)
+        else:
+            native_has_ring_target_lacks = c.get("cyclicity_match") is False
+            target_has_ring_native_lacks = False
         subs.append({
             "target_smiles": c.get('target_smiles'),
             "native_smiles": c.get('native_smiles'),
@@ -146,8 +162,10 @@ def _accommodation_facts_payload(data: dict) -> list[dict]:
             "target_mw": mw_t,
             "native_mw": mw_n,
             **({"native_to_target_mw_ratio": mw_ratio, "pocket_size_relation": pocket_rel} if mw_ratio is not None else {}),
-            "native_has_aromatic_target_lacks": c.get("aromaticity_match") is False,
-            "native_has_ring_target_lacks": c.get("cyclicity_match") is False,
+            "native_has_aromatic_target_lacks": native_has_aro_target_lacks,
+            "target_has_aromatic_native_lacks": target_has_aro_native_lacks,
+            "native_has_ring_target_lacks": native_has_ring_target_lacks,
+            "target_has_ring_native_lacks": target_has_ring_native_lacks,
         })
     return subs
 

@@ -20,7 +20,53 @@ from enzyme_discovery_agent.models.expansion import require_evaluated_seed
 _FOLDSEEK_API = "https://search.foldseek.com/api"
 _ALPHAFOLD_API = "https://alphafold.ebi.ac.uk/api/prediction/{accession}"
 _TARGET_ACCESSION = re.compile(r"AF-([A-Z0-9]+)-F\d+", re.I)
+_PDB_TARGET_RE = re.compile(r"^([0-9][A-Za-z0-9]{3})(?:-[^\s_]+)?(?:[._]([A-Za-z0-9]+))?", re.I)
+_PDB_UNIPROT_CACHE: dict[tuple[str, str], str | None] = {}
 _HEADERS = {"User-Agent": getattr(config, "USER_AGENT", "enzyme-discovery-agent/1.0")}
+
+
+def _map_pdb_chain_to_uniprot(pdb_id: str, chain: str = "") -> str | None:
+    """Resolve a PDB entry (and optional chain) to a UniProt accession via RCSB/UniProt."""
+    pdb_up = pdb_id.upper()
+    chain_up = chain.upper()
+    key = (pdb_up, chain_up)
+    if key in _PDB_UNIPROT_CACHE:
+        return _PDB_UNIPROT_CACHE[key]
+    acc: str | None = None
+    try:
+        # Query UniProt xref:pdb-{pdb_id} (fast, lightweight, returns primaryAccession)
+        url = (
+            f"https://rest.uniprot.org/uniprotkb/search?"
+            f"query=xref:pdb-{pdb_up}&format=json&size=5&fields=accession,xref_pdb"
+        )
+        resp = requests.get(url, headers=_HEADERS, timeout=15)
+        if resp.ok:
+            results = resp.json().get("results") or []
+            if chain_up:
+                for entry in results:
+                    for xref in entry.get("uniProtKBCrossReferences") or []:
+                        if xref.get("database") == "PDB" and str(xref.get("id", "")).upper() == pdb_up:
+                            for prop in xref.get("properties") or []:
+                                if prop.get("key") == "Chains":
+                                    chains_val = str(prop.get("value") or "")
+                                    chain_tokens = [
+                                        c.strip().upper()
+                                        for part in chains_val.split(",")
+                                        for c in part.split("=")[0].split("/")
+                                    ]
+                                    if chain_up in chain_tokens:
+                                        acc = entry.get("primaryAccession")
+                                        break
+                        if acc:
+                            break
+                    if acc:
+                        break
+            if not acc and len(results) == 1:
+                acc = results[0].get("primaryAccession")
+    except Exception:  # noqa: BLE001
+        acc = None
+    _PDB_UNIPROT_CACHE[key] = acc
+    return acc
 
 
 def _fetch_alphafold_structure(accession: str) -> str | None:
@@ -72,14 +118,25 @@ def _parse_foldseek_results(payload: dict, seed_accession: str, *, search_mode=N
             for alignment in alignments:
                 header = alignment.get("theader", "") or alignment.get("target", "")
                 match = _TARGET_ACCESSION.search(header)
-                if not match:
+                accession = match.group(1).upper() if match else None
+                if not accession and "pdb" in str(database).lower():
+                    target_token = (alignment.get("target") or header.split()[0] if header else "").strip()
+                    pdb_m = _PDB_TARGET_RE.match(target_token)
+                    if pdb_m:
+                        pdb_id = pdb_m.group(1).upper()
+                        chain = ""
+                        if "_" in target_token:
+                            chain = target_token.rsplit("_", 1)[-1]
+                        mapped = _map_pdb_chain_to_uniprot(pdb_id, chain)
+                        if mapped:
+                            accession = mapped.upper()
+                if not accession:
                     if unresolved is not None:
                         score,basis=_tm_score(alignment,search_mode)
                         unresolved.append({'structure_header':header,'source_database':database,
                             'tm_score':score,'tm_score_basis':basis,
                             'identity_status':'requires_sequence_identity_mapping_before_candidate_registration'})
                     continue
-                accession = match.group(1).upper()
                 if accession in seen:
                     continue
                 seen.add(accession)

@@ -33,7 +33,7 @@ logger = logging.getLogger("enzyme_agent")
 SCHEMA_VERSION = "1.0"
 STATUSES = frozenset({"derived_from_target", "inferred", "assumed"})
 UNCERTAINTIES = frozenset({"low", "medium", "high"})
-DIRECTIONS = frozenset({"cleavage", "formation", "transfer", "redox", "other"})
+DIRECTIONS = frozenset({"cleavage", "formation", "transfer", "redox", "isomerization", "other"})
 TOPOLOGIES = frozenset({
     "free_small_molecule", "carrier_protein_tethered", "polymer",
     "macromolecule", "mixed",
@@ -48,7 +48,7 @@ _LLM_SYSTEM = (
     "disagree. Reason ONLY about chemistry — never name a specific enzyme, gene, "
     "family, or organism, and never assume the answer. Return STRICT JSON:\n"
     "{\n"
-    '  "reaction_direction": "cleavage|formation|transfer|redox|other — the direction '
+    '  "reaction_direction": "cleavage|formation|transfer|redox|isomerization|other — the direction '
     'the TARGET reaction runs (e.g. hydrolysis/degradation/depolymerization = cleavage; '
     'ligation/synthesis/condensation = formation)",\n'
     '  "bond_types": ["canonical bond-type labels for the requested transformation; '

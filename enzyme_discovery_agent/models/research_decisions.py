@@ -329,7 +329,11 @@ def decision_context(run_dir, limit=6):
                 records.append({'accession':item.get('accession'), 'status':item.get('status'),
                                 'protein_name':data.get('protein_name'),
                                 'native_reactions':data.get('catalytic_activities') or [],
-                                'contradicted_claims':validation.get('contradicted_claims') or [],
+                                'contradicted_claims': (
+                                    validation.get('blocked_by_contradiction')
+                                    or validation.get('contradicted_claims')
+                                    or []
+                                ),
                                 'missing_required_claims':validation.get('blocking_claims') or [],
                                 'native_reaction_available':bool(data.get('catalytic_activities'))})
             assessment = {key:payload.get(key) for key in ('attempted','supported','evidence_pending','rejected','failed','sampled_family_groups')}

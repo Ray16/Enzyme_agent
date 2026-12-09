@@ -106,7 +106,7 @@ def _fetch_uniprot_entry_light(accession: str) -> dict | None:
     """Fetch minimal UniProt data for screening (single API call)."""
     url = (
         f"https://rest.uniprot.org/uniprotkb/{accession}.json"
-        f"?fields=accession,protein_name,ec,organism_name,gene_names,cc_catalytic_activity,xref_interpro,length"
+        f"?fields=accession,protein_name,ec,organism_name,gene_names,cc_catalytic_activity,cc_function,xref_interpro,length"
     )
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
@@ -1371,6 +1371,17 @@ def evaluate_candidate(
 
     if target_reaction_type or contract is not None:
         enzyme_chem = classify_reaction_chemistry(ec_numbers, catalytic_activities)
+    if literature_verified and not catalytic_activities:
+        mechanism = literature_evidence.get("mechanism") or {}
+        lit_bonds = mechanism.get("bond_types") or (
+            [mechanism.get("bond_formed")] if mechanism.get("bond_formed") else []
+        )
+        enzyme_chem = {
+            "bond_types": [b for b in lit_bonds if b],
+            "reaction_direction": mechanism.get("direction"),
+            "source": "primary_literature",
+        }
+    if (target_reaction_type or contract is not None) and enzyme_chem:
         target_chem = target_chemistry
         bond_warnings = check_bond_type_mismatch(enzyme_chem, target_chem)
         for w in bond_warnings:
@@ -1378,37 +1389,28 @@ def evaluate_candidate(
                 critical_warnings.append(w)
             else:
                 weaknesses.append(w)
-        eval_data["reaction_chemistry"] = enzyme_chem
-    if literature_verified and not catalytic_activities:
-        mechanism = literature_evidence.get("mechanism") or {}
-        enzyme_chem = {
-            "bond_types": mechanism.get("bond_types") or [mechanism.get("bond_formed")],
-            "reaction_direction": mechanism.get("direction"),
-            "source": "primary_literature",
-        }
+    if enzyme_chem:
         eval_data["reaction_chemistry"] = enzyme_chem
 
     # Substrate size mismatch detection
     if substrate_similarity and substrate_similarity.get("property_comparisons"):
-        worst_mw_sim = min(
-            (p.get("mw_similarity", 1.0)
-             for p in substrate_similarity["property_comparisons"]),
-            default=1.0,
+        worst_p = min(
+            substrate_similarity["property_comparisons"],
+            key=lambda item: item.get("mw_similarity", 1.0),
         )
+        worst_mw_sim = worst_p.get("mw_similarity", 1.0)
         if worst_mw_sim < config.MW_SEVERE_MISMATCH_THRESHOLD:
-            p = substrate_similarity["property_comparisons"][0]
             critical_warnings.append(
                 f"SEVERE SIZE MISMATCH: native substrate MW "
-                f"({p.get('mw_native', 0):.0f} Da) vs target "
-                f"({p.get('mw_target', 0):.0f} Da) -- "
+                f"({worst_p.get('mw_native', 0):.0f} Da) vs target "
+                f"({worst_p.get('mw_target', 0):.0f} Da) -- "
                 f"{worst_mw_sim:.0%} similarity"
             )
         elif worst_mw_sim < config.MW_MODERATE_MISMATCH_THRESHOLD:
-            p = substrate_similarity["property_comparisons"][0]
             weaknesses.append(
                 f"SUBSTRATE SIZE MISMATCH: native substrate MW "
-                f"({p.get('mw_native', 0):.0f} Da) vs target "
-                f"({p.get('mw_target', 0):.0f} Da)"
+                f"({worst_p.get('mw_native', 0):.0f} Da) vs target "
+                f"({worst_p.get('mw_target', 0):.0f} Da)"
             )
 
     # Per-substrate mismatch warning
@@ -1499,7 +1501,7 @@ def evaluate_candidate(
     update_candidate_registry(run_dir, accession, eval_status, metadata={
         "protein_name": protein_name,
         "gene_names": gene_names,
-        "literature_name": literature_name,
+        **({"literature_name": literature_name} if literature_name else {}),
         "organism": organism,
         "sequence_length": seq_length,
         "ec_numbers": ec_numbers,

@@ -86,7 +86,7 @@ EC_BOND_TYPE_MAP: dict[tuple[int, int], dict] = {
     (6, 2): {"bond_type": "thioester", "direction": "formation", "context": "C-S ligase (acid-thiol ligase)"},
     (6, 3): {"bond_type": "amide", "direction": "formation", "context": "C-N ligase (amide bond formation)"},
     (6, 4): {"bond_type": "C-C", "direction": "formation", "context": "C-C ligase (carboxylase)"},
-    (6, 5): {"bond_type": "C-halide", "direction": "formation", "context": "C-halide ligase"},
+    (6, 5): {"bond_type": "phosphoester", "direction": "formation", "context": "phosphoric-ester ligase"},
     (6, 6): {"bond_type": "metal-N", "direction": "formation", "context": "metal-nitrogen ligase"},
     # EC 7 — Translocases
     (7, 1): {"bond_type": "translocation", "direction": "translocation", "context": "hydrolysis-coupled transport"},

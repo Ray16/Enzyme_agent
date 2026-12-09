@@ -544,7 +544,7 @@ def extract_target_bond_type(target_reaction_type: str) -> dict:
     bond_keywords = [
         ("thioester", ("thioester",)),
         ("phosphoester", ("phosphoester",)),
-        ("phosphodiester", ("phosphodiester",)),
+        ("phosphodiester", ("phosphoester",)),
         ("glycosidic", ("glycosidic",)),
         ("disulfide", ("S-S",)),
         ("peptide", ("peptide",)),
@@ -848,8 +848,8 @@ def compare_substrate_properties(
     cyclic_match = t_props.is_cyclic == n_props.is_cyclic
 
     return {
-        "target_smiles": target_smi[:60],
-        "native_smiles": native_smi[:60],
+        "target_smiles": target_smi,
+        "native_smiles": native_smi,
         "mw_target": round(mw_t, 1),
         "mw_native": round(mw_n, 1),
         "mw_similarity": round(mw_sim, 3),
@@ -883,6 +883,10 @@ def compare_substrate_properties(
         "functional_group_counts_native": fg_counts_n,
         "aromaticity_match": arom_match,
         "cyclicity_match": cyclic_match,
+        "target_is_aromatic": bool(t_props.is_aromatic),
+        "native_is_aromatic": bool(n_props.is_aromatic),
+        "target_is_cyclic": bool(t_props.is_cyclic),
+        "native_is_cyclic": bool(n_props.is_cyclic),
     }
 
 

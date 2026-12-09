@@ -227,15 +227,7 @@ def _recover_literature_papers(run_dir: str | None) -> list[dict]:
                     recovered.extend(item for item in data.get(name, []) if isinstance(item, dict))
         except (OSError, json.JSONDecodeError, AttributeError):
             continue
-    seen = set()
-    papers: list[dict] = []
-    for paper in recovered:
-        key = (paper.get("pmid"), paper.get("doi"), paper.get("title"))
-        if key in seen:
-            continue
-        seen.add(key)
-        papers.append(paper)
-    return papers
+    return _dedup_papers(recovered)
 
 
 @tool(
@@ -310,14 +302,14 @@ def _parse_pubmed_article(article_elem) -> dict | None:
         return None
 
     title_elem = article.find("ArticleTitle")
-    title = title_elem.text if title_elem is not None else ""
+    title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
 
     abstract_parts = []
     abstract_elem = article.find("Abstract")
     if abstract_elem is not None:
         for text_elem in abstract_elem.findall("AbstractText"):
             label = text_elem.get("Label", "")
-            text = text_elem.text or ""
+            text = "".join(text_elem.itertext()).strip()
             if label:
                 abstract_parts.append(f"{label}: {text}")
             else:
@@ -998,7 +990,7 @@ def search_crossref(
 # Entity extraction from paper abstracts
 # ---------------------------------------------------------------------------
 
-_GENE_RE = re.compile(r'\b([A-Z][a-z]{1,3}[A-Z]\d{0,2})\b')
+_GENE_RE = re.compile(r'\b([A-Za-z][a-z]{1,3}[A-Z]\d{0,2})\b')
 _GENE_RE2 = re.compile(r'\b([A-Z]{2,4}[a-z][A-Z0-9])\b')
 _EC_RE = re.compile(r'EC\s*(\d+\.\d+\.\d+\.[\d\*\-]+)')
 _GENBANK_RE = re.compile(r'\b([A-Z]{3}\d{5}(?:\.\d+)?)\b')
@@ -1265,10 +1257,10 @@ def _dedup_papers(papers: list[dict]) -> list[dict]:
     record is registered even when the record is dropped, so identity bridges across
     records that overlap on different ids.
     """
-    seen_doi: set[str] = set()
-    seen_pmid: set[str] = set()
-    seen_oa: set[str] = set()
-    seen_title: set[str] = set()
+    seen_doi: dict[str, int] = {}
+    seen_pmid: dict[str, int] = {}
+    seen_oa: dict[str, int] = {}
+    seen_title: dict[str, int] = {}
     out: list[dict] = []
     for p in papers:
         doi = (p.get("doi") or "").strip().lower()
@@ -1276,21 +1268,33 @@ def _dedup_papers(papers: list[dict]) -> list[dict]:
         oa = (p.get("openalex_id") or "").strip()
         title = (p.get("title") or "").strip().lower()
         has_id = bool(doi or pmid or oa)
-        is_dup = ((doi and doi in seen_doi)
-                  or (pmid and pmid in seen_pmid)
-                  or (oa and oa in seen_oa)
-                  or (not has_id and title and title in seen_title))
-        # Register all identifiers regardless, so identity bridges across records.
+        dup_idx = None
+        if doi and doi in seen_doi:
+            dup_idx = seen_doi[doi]
+        elif pmid and pmid in seen_pmid:
+            dup_idx = seen_pmid[pmid]
+        elif oa and oa in seen_oa:
+            dup_idx = seen_oa[oa]
+        elif not has_id and title and title in seen_title:
+            dup_idx = seen_title[title]
+
+        if dup_idx is not None:
+            merged = _merge_records(out[dup_idx], p)
+            out[dup_idx] = merged
+            idx = dup_idx
+        else:
+            idx = len(out)
+            out.append(dict(p))
+
+        # Register all identifiers against the kept index so identity bridges across records.
         if doi:
-            seen_doi.add(doi)
+            seen_doi.setdefault(doi, idx)
         if pmid:
-            seen_pmid.add(pmid)
+            seen_pmid.setdefault(pmid, idx)
         if oa:
-            seen_oa.add(oa)
+            seen_oa.setdefault(oa, idx)
         if not has_id and title:
-            seen_title.add(title)
-        if not is_dup:
-            out.append(p)
+            seen_title.setdefault(title, idx)
     return out
 
 

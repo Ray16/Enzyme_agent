@@ -66,7 +66,10 @@ class EntityExtractionGate:
         all_new_genes = new_genes + deep_genes
 
         if not all_new_genes and not new_genbank:
-            return GateResult(intercept=False)
+            return GateResult(
+                intercept=False,
+                state_updates={"entity_extraction_done": True},
+            )
 
         gene_names_str = ", ".join(
             g["name"] if isinstance(g, dict) else str(g)

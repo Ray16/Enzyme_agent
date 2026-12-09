@@ -494,7 +494,7 @@ def _check_landscape_coverage(run_dir: Path) -> tuple[bool, list[str]]:
     if not landscape:
         return True, []
 
-    gene_re = re.compile(r'\b([A-Z][a-z]{1,3}[A-Z]\d{0,2})\b')
+    gene_re = re.compile(r'\b([A-Za-z][a-z]{1,3}[A-Z]\d{0,2})\b')
     blacklist = {
         "ATP", "ADP", "AMP", "GTP", "CoA", "NAD", "FAD", "NRPS", "KEGG",
         "PDB", "NCBI", "BLAST", "FPLC", "HPLC", "DMSO", "HEPES",

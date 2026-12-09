@@ -683,8 +683,21 @@ def _member_name(entry: dict) -> str:
 
 
 def _member_ec(entry: dict) -> list[str]:
-    rec = entry.get("proteinDescription", {}).get("recommendedName", {})
-    return [e.get("value", "") for e in rec.get("ecNumbers", []) if e.get("value")]
+    pd = entry.get("proteinDescription") or {}
+    ecs: list[str] = []
+    seen: set[str] = set()
+    sources = [pd.get("recommendedName") or {}]
+    sources.extend(pd.get("submissionNames") or [])
+    sources.extend(pd.get("alternativeNames") or [])
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for e in src.get("ecNumbers", []) or []:
+            val = e.get("value", "") if isinstance(e, dict) else ""
+            if val and val not in seen:
+                seen.add(val)
+                ecs.append(val)
+    return ecs
 
 
 def _member_native_reaction(entry: dict) -> str:
@@ -712,11 +725,11 @@ def interpro_name(fold_id: str) -> str:
         return _interpro_name_cache[fold_id]
     name = fold_id
     try:
-        from enzyme_discovery_agent.tools.database import _interpro_fetch
-        data = _interpro_fetch(
-            [f"https://www.ebi.ac.uk/interpro/api/entry/interpro/{fold_id}"],
-            context="InterPro name",
+        req = urllib.request.Request(
+            f"https://www.ebi.ac.uk/interpro/api/entry/interpro/{fold_id}",
+            headers={"Accept": "application/json"},
         )
+        data = json.loads(request_with_retry(req, timeout=15).decode())
         nm = (((data or {}).get("metadata") or {}).get("name") or {}).get("name")
         if nm:
             name = nm
