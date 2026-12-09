@@ -44,10 +44,18 @@ def _load_pose_confidence(pred_path: Path) -> dict:
 
 
 def _pose_clash_metrics(atoms, by_chain, entities, ligand_atom_maps, attack_distance: float) -> dict:
-    """Detect severe heavy-atom steric overlaps involving substrates (< 1.5 A)."""
+    """Detect severe heavy-atom steric overlaps involving substrates (< 1.5 A).
+
+    Hydrogens/deuteriums are excluded so H-bond contacts (1.0-1.4 A) never trigger false clashes.
+    """
     import numpy as np
 
-    protein_xyz = np.array([v["xyz"] for v in atoms.values() if v.get("protein")])
+    _HYDROGENS = frozenset({"H", "D"})
+
+    def _is_heavy(v) -> bool:
+        return str(v.get("element", "")).upper() not in _HYDROGENS
+
+    protein_xyz = np.array([v["xyz"] for v in atoms.values() if v.get("protein") and _is_heavy(v)])
     sub_set = set(ligand_atom_maps or {})
     cofactor_chains = []
     substrate_chains = []
@@ -60,21 +68,19 @@ def _pose_clash_metrics(atoms, by_chain, entities, ligand_atom_maps, attack_dist
             if ch in sub_set:
                 substrate_chains.append(ch)
             else:
-                elems = {str(v.get("element", "")).upper() for _, v in chain_atoms}
-                if not (elems <= _METAL_ELEMENTS):
+                elems = {str(v.get("element", "")).upper() for _, v in chain_atoms if _is_heavy(v)}
+                if elems and not (elems <= _METAL_ELEMENTS):
                     cofactor_chains.append(ch)
 
     min_sub_prot = None
     min_sub_cof = None
-    cof_xyz = (
-        np.array([v["xyz"] for ch in cofactor_chains for _, v in by_chain.get(ch, ())])
-        if cofactor_chains
-        else np.empty((0, 3))
-    )
+    cof_heavy = [v["xyz"] for ch in cofactor_chains for _, v in by_chain.get(ch, ()) if _is_heavy(v)]
+    cof_xyz = np.array(cof_heavy) if cof_heavy else np.empty((0, 3))
     for ch in substrate_chains:
-        s_xyz = np.array([v["xyz"] for _, v in by_chain.get(ch, ())])
-        if not len(s_xyz):
+        sub_heavy = [v["xyz"] for _, v in by_chain.get(ch, ()) if _is_heavy(v)]
+        if not sub_heavy:
             continue
+        s_xyz = np.array(sub_heavy)
         if len(protein_xyz):
             d_sp = float(np.linalg.norm(protein_xyz[:, None, :] - s_xyz[None, :, :], axis=2).min())
             min_sub_prot = d_sp if min_sub_prot is None else min(min_sub_prot, d_sp)

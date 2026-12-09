@@ -196,17 +196,26 @@ def worker(job):
         env=os.environ.copy(); env.update({name:'1' for name in THREADS})
         env.pop('PYTHONPATH',None)
         seed = int(request.get('seed', 42))
+        recycling_steps = request.get('recycling_steps', policy.get('recycling_steps'))
+        sampling_steps = request.get('sampling_steps', policy.get('sampling_steps'))
+        extra_step_flags = []
+        if recycling_steps is not None:
+            extra_step_flags += ['--recycling_steps', str(int(recycling_steps))]
+        if sampling_steps is not None:
+            extra_step_flags += ['--sampling_steps', str(int(sampling_steps))]
         command=['taskset','-c',','.join(map(str,cpus)),str(GATE),'run',str(gpu),'--label','discovery-'+key[:12],'--',
                  'bash',str(KIT/'_kit_run.sh'),'pred','--config','h100','--mode','exact',
                  '--input',request['input_yaml'],'--out_dir',str(job/'outputs'),
                  '--diffusion_samples',str(request['expected_predictions']),'--seed',str(seed),
-                 '--num_workers','0','--preprocessing-threads','1','--output_format','pdb']
+                 '--num_workers','0','--preprocessing-threads','1','--output_format','pdb',
+                 *extra_step_flags]
         producer=KIT/'_kit_run.sh';batch_size=request['expected_predictions']
         if profile=='stock_fp32_serial':
             producer=Path(policy['serial_producer']);batch_size=1
             options=['predict',request['input_yaml'],'--out_dir',str(job/'outputs'),'--diffusion_samples',str(request['expected_predictions']),
                      '--seed',str(seed),'--num_workers','0','--preprocessing-threads','1','--output_format','pdb',
-                     '--max_parallel_samples','1','--cache',str(NFS/'.boltz'),'--model','boltz2','--no_kernels']
+                     '--max_parallel_samples','1','--cache',str(NFS/'.boltz'),'--model','boltz2','--no_kernels',
+                     *extra_step_flags]
             boltz.main.cli.commands['predict'].make_context('predict',options[1:])
             prefix=command[:command.index('--')+1]
             command=prefix+[policy['worker_python'],'-u',str(producer)]+options
@@ -276,7 +285,9 @@ def worker(job):
             target=destination/file.name
             if target.exists() or target.is_symlink(): raise RuntimeError('Output slot already exists; preserve for reconciliation')
             target.symlink_to(file)
-        provenance={'python_version':sys.version.split()[0],'host':socket.gethostname()}
+        provenance={'python_version':sys.version.split()[0],'host':socket.gethostname(),
+                    'recycling_steps':int(recycling_steps) if recycling_steps is not None else None,
+                    'sampling_steps':int(sampling_steps) if sampling_steps is not None else None}
         try:
             import importlib.metadata as _ilm
             provenance['boltz_version']=_ilm.version('boltz')

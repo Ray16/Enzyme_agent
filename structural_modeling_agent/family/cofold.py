@@ -75,6 +75,29 @@ def execute_job(job, backend, directory, resource_attempt=0):
     return _execute_job(job, backend, directory, resource_attempt=resource_attempt, owner_live_fn=provider_owner_live)
 
 
+def triage_passed(analysis, *, min_near_attack_fraction=0.05, min_iptm=0.5, min_plddt=0.5):
+    """Return True when a coarse-triage (e.g., 10-15 pose) Step-1 ensemble justifies full 50-pose expansion."""
+    geom = (analysis or {}).get("geometry") or {}
+    holo = (analysis or {}).get("holo_seating") or {}
+    if (analysis or {}).get("identity_pass_poses") == 0:
+        return False
+    valid_poses = geom.get("valid_poses", (analysis or {}).get("valid_poses"))
+    if valid_poses is not None and int(valid_poses) <= 0:
+        return False
+    if holo.get("status") == "warning_seating_artifact":
+        return False
+    naf = geom.get("near_attack_fraction")
+    if naf is not None and float(naf) < float(min_near_attack_fraction):
+        return False
+    iptm = geom.get("mean_iptm")
+    if iptm is not None and float(iptm) < float(min_iptm):
+        return False
+    plddt = geom.get("mean_plddt")
+    if plddt is not None and float(plddt) < float(min_plddt):
+        return False
+    return True
+
+
 def step1_gate_reason(out_dir, accession):
     """Return a non-empty failure reason if completed Step-1 cofold for accession failed viability."""
     out_dir = Path(out_dir)

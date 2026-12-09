@@ -65,7 +65,7 @@ def split_cofold(cofold_pdb, out_dir, *, cofactor_resname="ATP", cofactor_atoms=
     for r in het:
         groups.setdefault(r["chain"], []).append(r)
     want = set(cofactor_atoms)
-    atp = sub = None; metals = []
+    atp = None; metals = []; sub_groups = []
     for ch, g in groups.items():
         names = {a["name"] for a in g}
         if want <= names:
@@ -73,7 +73,14 @@ def split_cofold(cofold_pdb, out_dir, *, cofactor_resname="ATP", cofactor_atoms=
         elif len(g) == 1 and g[0]["elem"] in METALS:
             metals.append(g[0])          # keep ALL metals (e.g. the 2 Mg of a two-metal site)
         else:
-            sub = g if sub is None else sub + g
+            sub_groups.append((ch, g))
+    if len(sub_groups) > 1:
+        chains_str = ", ".join(ch for ch, _ in sub_groups)
+        raise ValueError(
+            f"Multiple distinct substrate chains detected ({chains_str}) in {cofold_pdb}; "
+            "refusing to silently merge into a single SUB residue. Use barrier/components.py for multi-substrate prep."
+        )
+    sub = sub_groups[0][1] if sub_groups else None
     if not atp:
         raise AssertionError(f"could not find cofactor (atoms {sorted(want)}) in {cofold_pdb}")
     if require_metal and not metals:
@@ -325,7 +332,8 @@ def build_tleap(out_dir, resname, ion_set="1264", *, polarizabilities=None, pol_
     for a in (cofactor_lib, cofactor_frcmod):
         shutil.copy(asset_dir() / a, out / a)
     n_shell = seed_metal_waters(out, target_coord=metal_target_coord) if (seed_waters and has_metal) else 0
-    frc = "frcmod.ions234lm_1264_tip3p" if ion_set == "1264" else "frcmod.ions234lm_126_tip3p"
+    _wm_tag = water_model.lower() if water_model.lower() in {"tip3p", "opc", "spce", "tip4pew"} else "tip3p"
+    frc = f"frcmod.ions234lm_1264_{_wm_tag}" if ion_set == "1264" else f"frcmod.ions234lm_126_{_wm_tag}"
 
     def _leap(salt_pairs):
         return _leap_script(frc, salt_pairs=salt_pairs, has_cofactor=True, has_metal=has_metal,
@@ -353,7 +361,7 @@ def build_tleap(out_dir, resname, ion_set="1264", *, polarizabilities=None, pol_
         {"salt_molarity": salt_molarity, "salt_pairs_added": salt_pairs,
          "n_waters": _count_waters(out / "complex.prmtop")}))
     topology = out / "complex.prmtop"
-    if ion_set == "1264":
+    if ion_set == "1264" and has_metal:
         from .parameters import install_c4
         if polarizabilities is None:
             import os
