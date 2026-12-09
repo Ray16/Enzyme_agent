@@ -104,6 +104,78 @@ def _controller_lock(run_dir):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _extract_uniprot_summary(entry: dict) -> dict:
+    """Deterministically extract key structural/catalytic facts from a UniProt JSON entry."""
+    rec = (entry.get("proteinDescription") or {}).get("recommendedName") or {}
+    full_name = ((rec.get("fullName") or {}).get("value")) or ""
+    catalytic = []
+    cofactors = []
+    subunits = []
+    for comment in entry.get("comments") or []:
+        ctype = comment.get("commentType", "")
+        if ctype == "CATALYTIC ACTIVITY":
+            rxn = comment.get("reaction") or {}
+            catalytic.append({"name": rxn.get("name"), "ec_number": rxn.get("ecNumber")})
+        elif ctype == "COFACTOR":
+            for cof in comment.get("cofactors") or []:
+                if cof.get("name"):
+                    cofactors.append(cof["name"])
+            for txt in comment.get("texts") or []:
+                if txt.get("value"):
+                    cofactors.append(txt["value"])
+        elif ctype == "SUBUNIT":
+            for txt in comment.get("texts") or []:
+                if txt.get("value"):
+                    subunits.append(txt["value"])
+    sites = []
+    for feat in entry.get("features") or []:
+        ftype = feat.get("type", "")
+        if ftype in {"Active site", "Binding site", "Metal binding", "Site", "Modified residue", "Disulfide bond"}:
+            loc = feat.get("location") or {}
+            start = (loc.get("start") or {}).get("value")
+            end = (loc.get("end") or {}).get("value")
+            item = {"type": ftype, "position": start}
+            if end is not None and end != start:
+                item["end"] = end
+            if feat.get("description"):
+                item["description"] = feat["description"]
+            ligand = (feat.get("ligand") or {}).get("name")
+            if ligand:
+                item["ligand"] = ligand
+            sites.append(item)
+    pdbs = []
+    for xref in entry.get("uniProtKBCrossReferences") or []:
+        if xref.get("database") == "PDB" and xref.get("id"):
+            props = {p.get("key"): p.get("value") for p in (xref.get("properties") or [])}
+            pdbs.append({"id": xref["id"], "method": props.get("Method"), "resolution": props.get("Resolution")})
+    seq = entry.get("sequence") or {}
+    return {
+        "accession": entry.get("primaryAccession"),
+        "protein_name": full_name,
+        "organism": (entry.get("organism") or {}).get("scientificName"),
+        "length": seq.get("length") or (len(seq["value"]) if isinstance(seq.get("value"), str) else None),
+        "catalytic_activity": catalytic[:6],
+        "cofactors": cofactors[:10],
+        "subunit": subunits[:4],
+        "active_and_binding_sites": sites[:40],
+        "pdb_structures": pdbs[:15],
+    }
+
+
+def _extract_pdb_summary(entry: dict) -> dict:
+    """Deterministically extract key metadata from an RCSB PDB core entry JSON."""
+    info = entry.get("rcsb_entry_info") or {}
+    return {
+        "pdb_id": entry.get("rcsb_id"),
+        "title": (entry.get("struct") or {}).get("title"),
+        "methods": [e.get("method") for e in (entry.get("exptl") or []) if e.get("method")],
+        "resolution_A": info.get("resolution_combined"),
+        "polymer_entity_count": info.get("polymer_entity_count"),
+        "assembly_count": info.get("assembly_count"),
+        "bound_ligands": info.get("nonpolymer_bound_components") or [],
+    }
+
+
 class ModelingAgent:
     def __init__(self, *, task_path=None, run_dir=None, model=None, backend_path=None,
                  resume=False, llm_client=None, discovery_run_path=None, results_root=None, system_id=None,
@@ -352,6 +424,19 @@ class ModelingAgent:
             import xml.etree.ElementTree as ET
             text = " ".join(ET.fromstring(text).itertext())
         source = self._source(text, kind, identifier)
+        structured = None
+        if kind == "uniprot":
+            try:
+                structured = _extract_uniprot_summary(response.json())
+            except Exception:
+                structured = None
+        elif kind == "pdb":
+            try:
+                structured = _extract_pdb_summary(response.json())
+            except Exception:
+                structured = None
+        if structured is not None:
+            source = {**source, "structured_summary": structured, "excerpt": text[:2000]}
         if kind == "uniprot" and identifier in self.state["candidates"]:
             entry = response.json()
             sequence = (entry.get("sequence") or {}).get("value")

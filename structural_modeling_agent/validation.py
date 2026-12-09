@@ -421,6 +421,7 @@ def _protein_completeness(atoms, chain, policy):
         if key[0] == chain and atom["protein"]:
             residues.setdefault((key[1], atom["resname"]), set()).add(key[2])
     checks = []
+    passed_residues = 0
     for (number, name), present in residues.items():
         modifications = [m for m in policy.get("modified_residues", []) if m.get("resname") == name]
         if name in _SIDECHAINS:
@@ -443,10 +444,17 @@ def _protein_completeness(atoms, chain, policy):
                 evidence = _source_checks(exception.get("evidence"), f"protein_omission.{chain}.{number}")
                 checks.extend(evidence)
                 declared_missing.append(exception["atom"])
-        checks.append(_check(f"protein_completeness.{chain}.{number}", "fail" if wrong_elements else "abstain" if missing else "pass",
-                             "required residue heavy atoms compared with observed inventory", residue_name=name,
-                             missing_atoms=sorted(missing), declared_missing_atoms=sorted(declared_missing),
-                             wrong_element_atoms=sorted(wrong_elements)))
+        if wrong_elements or missing:
+            checks.append(_check(f"protein_completeness.{chain}.{number}", "fail" if wrong_elements else "abstain",
+                                 "required residue heavy atoms compared with observed inventory", residue_name=name,
+                                 missing_atoms=sorted(missing), declared_missing_atoms=sorted(declared_missing),
+                                 wrong_element_atoms=sorted(wrong_elements)))
+        else:
+            passed_residues += 1
+    if passed_residues:
+        checks.append(_check(f"protein_completeness.{chain}", "pass",
+                             "all remaining protein residues matched required heavy-atom inventories",
+                             passed_residues=passed_residues, total_residues=len(residues)))
     return checks
 
 

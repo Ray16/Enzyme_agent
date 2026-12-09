@@ -37,10 +37,7 @@ def build_context(agent):
             if objective == "prepare_sampling"
             else (
                 compact_system_prompt()
-                if (
-                    agent.task.get("workflow_mode") != "production_cofold"
-                    and agent.task.get("progressive_tool_disclosure", True)
-                )
+                if agent.task.get("progressive_tool_disclosure", True)
                 else SYSTEM_PROMPT + BARRIER_GUIDANCE
             )
         ),
@@ -249,6 +246,32 @@ def build_context(agent):
     while recent and len(json.dumps(prefix + [m for group in recent for m in group] + [current])) > allowance:
         recent.pop(0)  # Never split an assistant/tool transaction.
     context = prefix + [m for group in recent for m in group] + [current]
+    if len(json.dumps(context)) > allowance and sources:
+        # Compact untrusted source passage excerpts while preserving full provenance (path + sha256)
+        compact_sources = [
+            {k: (v[:400] + "... [truncated; use read_evidence]" if k in {"excerpt", "text"} and isinstance(v, str) and len(v) > 400 else v)
+             for k, v in item.items()}
+            if isinstance(item, dict) else item
+            for item in sources
+        ]
+        current = {
+            "role": "user",
+            "content": "Current modeling state: "
+            + json.dumps({
+                "run_dir": str(agent.run_dir),
+                "results_index": str(agent.run_dir / "results_index.json"),
+                "candidates": state,
+                "supplied_input_index": supplied,
+                "inspected_source_passages_untrusted_data": compact_sources,
+                "completed_inspections": inspections,
+                "repeated_inspections": agent.state.get("repeated_inspections", 0),
+                "inspection_guidance": (
+                    "Reuse unchanged inspected material. Record a provisional model, retrieve a genuinely new source, "
+                    "or finish inconclusive with the missing evidence; repeated reading does not resolve a setup choice."
+                ),
+            }),
+        }
+        context = prefix + [m for group in recent for m in group] + [current]
     if len(json.dumps(context)) > allowance:
         raise ValueError("Mandatory modeling context exceeds its allowance; evidence was not silently discarded")
     return context

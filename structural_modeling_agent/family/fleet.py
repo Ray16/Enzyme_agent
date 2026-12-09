@@ -85,8 +85,14 @@ def launch(run, specification, out, launch_workers=False):
     else:
         inspections = [_inspect_host_safe((h, project)) for h in hosts]
 
+    min_free_gpus = int(task.get('min_free_gpus_cluster', 2))
+    max_ensembles = int(task.get('max_candidate_ensembles', 200))
+    total_free_cluster_gpus = sum(len(v) for v in by_host.values())
+    max_fleet_workers = max(0, total_free_cluster_gpus - min_free_gpus)
     queue_cache = None
     for host, node, err in inspections:
+        if len(workers) >= max_fleet_workers:
+            break
         indices = by_host[host]
         if err is not None:
             errors.append({'host': host, 'reason': err})
@@ -106,6 +112,7 @@ def launch(run, specification, out, launch_workers=False):
             len(node['free_cpus']) // 5,
             max(0, int((node['online'] - max(node['load'])) // 5)),
             node['available_ram'] // (16 * 1024**3),
+            max(0, max_fleet_workers - len(workers)),
         )
         cpus = node['free_cpus']
         for slot, (gpu, small) in enumerate(eligible[:capacity]):
@@ -138,7 +145,7 @@ def launch(run, specification, out, launch_workers=False):
                     'minimum_gpu_memory_mib': minimum_vram,
                     'allowed_gpu_indices': [index for index, _ in eligible],
                     'gpu_dispatch_root': str(out / 'gpu_dispatch'),
-                    'max_candidate_ensembles': None,
+                    'max_candidate_ensembles': max_ensembles,
                 },
             }
             backend_path = directory / 'backend.json'
