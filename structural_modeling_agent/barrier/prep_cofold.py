@@ -140,8 +140,69 @@ def apply_protonation_overrides(protein_pdb, overrides):
     return applied
 
 
+def verify_rdkit_substrate_graph(mol2_path, *, expected_net_charge=None, smiles=None):
+    """Verify parameterized MOL2 against barrier.components.mol2_tables and authoritative RDKit graph.
+
+    Fails closed on any charge mismatch (>0.005 e), non-finite coordinates, duplicate atom names,
+    or heavy-atom elemental/count mismatch against the authoritative SMILES graph.
+    """
+    from collections import Counter
+    from .components import mol2_tables
+
+    table = mol2_tables(mol2_path)
+    atoms = table.get("ATOM") or []
+    if not atoms:
+        raise ValueError(f"Parameterized MOL2 has no ATOM records: {mol2_path}")
+    names = [a[1] for a in atoms]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate atom names in parameterized MOL2")
+    coords = np.array([[float(v) for v in a[2:5]] for a in atoms])
+    if not np.isfinite(coords).all():
+        raise ValueError("Non-finite coordinates in parameterized MOL2")
+    charges = [float(a[8]) for a in atoms]
+    if not all(np.isfinite(c) for c in charges):
+        raise ValueError("Non-finite partial charges in parameterized MOL2")
+    q_sum = float(sum(charges))
+    if expected_net_charge is not None and abs(q_sum - float(expected_net_charge)) > 0.005:
+        raise ValueError(
+            f"Parameterized ligand charge mismatch: MOL2 sum={q_sum:.4f} vs expected {expected_net_charge}"
+        )
+
+    def _elem(atom_type: str) -> str:
+        t = atom_type.split(".")[0].lower()
+        if t in {"cl", "br", "si", "fe", "mg", "mn", "zn", "ca", "cu", "ni", "co", "na", "se"}:
+            return t.capitalize()
+        return t[0].upper()
+
+    mol2_heavy = Counter(_elem(a[5]) for a in atoms if _elem(a[5]) not in {"H", "D"})
+    if smiles is not None:
+        from rdkit import Chem
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            raise ValueError(f"Invalid authoritative substrate SMILES: {smiles!r}")
+        ref_heavy = Counter(a.GetSymbol() for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
+        if mol2_heavy != ref_heavy:
+            raise ValueError(
+                f"Parameterized MOL2 heavy-atom composition {dict(mol2_heavy)} "
+                f"does not match authoritative RDKit graph {dict(ref_heavy)}"
+            )
+        ref_charge = int(Chem.GetFormalCharge(mol))
+        if expected_net_charge is not None and ref_charge != int(expected_net_charge):
+            raise ValueError(
+                f"Authoritative SMILES formal charge ({ref_charge}) disagrees with expected_net_charge ({expected_net_charge})"
+            )
+    return {
+        "verified": True,
+        "mol2_path": str(Path(mol2_path).resolve()),
+        "n_atoms": len(atoms),
+        "heavy_atom_count": int(sum(mol2_heavy.values())),
+        "heavy_composition": dict(mol2_heavy),
+        "charge_sum": round(q_sum, 4),
+    }
+
+
 def param_substrate(sub_rows, atp_rows, out_dir, resname, net_charge, ph=8.0, *,
-                    anchor_atom="PA", nuc_elements=("O",)):
+                    anchor_atom="PA", nuc_elements=("O",), smiles=None):
     """Protonate the substrate (obabel at `ph`; 8.0 = experimental assay pH) + antechamber
     GAFF2/AM1-BCC at the spec's formal charge. Returns the cofold atom name of the nucleophile:
     the substrate atom of element in `nuc_elements` (default O, for a carboxylate; pass ('N',)
@@ -172,6 +233,7 @@ def param_substrate(sub_rows, atp_rows, out_dir, resname, net_charge, ph=8.0, *,
     (out / "antechamber.log").write_text(ac.stdout + "\n" + ac.stderr)
     ac.check_returncode()
     if (out / "sub.mol2").exists():
+        verify_rdkit_substrate_graph(out / "sub.mol2", expected_net_charge=net_charge, smiles=smiles)
         subprocess.run(["parmchk2", "-i", "sub.mol2", "-f", "mol2", "-o", "sub.frcmod", "-s", "gaff2"],
                        cwd=out, capture_output=True, text=True, check=True)
     return nuc_name
@@ -330,7 +392,12 @@ def build_tleap(out_dir, resname, ion_set="1264", *, polarizabilities=None, pol_
     cofactor_lib = cofactor_lib or f"{cofactor_resname}.lib"
     cofactor_frcmod = cofactor_frcmod or f"{cofactor_resname}.frcmod"
     for a in (cofactor_lib, cofactor_frcmod):
-        shutil.copy(asset_dir() / a, out / a)
+        src_asset = asset_dir() / a
+        if not src_asset.is_file():
+            raise ValueError(
+                f"Unsupported cofactor {cofactor_resname!r}: missing {a} in {asset_dir()}"
+            )
+        shutil.copy(src_asset, out / a)
     n_shell = seed_metal_waters(out, target_coord=metal_target_coord) if (seed_waters and has_metal) else 0
     _wm_tag = water_model.lower() if water_model.lower() in {"tip3p", "opc", "spce", "tip4pew"} else "tip3p"
     frc = f"frcmod.ions234lm_1264_{_wm_tag}" if ion_set == "1264" else f"frcmod.ions234lm_126_{_wm_tag}"

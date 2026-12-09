@@ -237,3 +237,176 @@ def run_operator(folder, python, code, inputs, outputs, seconds, authorize):
                   scope='Execution and file integrity only; inspect measurements before declaring a stage passed')
     (folder/'result.json').write_text(json.dumps(result, indent=2))
     return dict(artifact=str(folder/'result.json'), **result)
+
+
+def _op_structure_inventory(bound_inputs: list[dict], params: dict, out_dir: Path) -> list[dict]:
+    """Deterministic PDB/CIF heavy-atom chain, residue, cofactor, and metal inventory."""
+    if len(bound_inputs) != 1:
+        raise ValueError("structure_inventory requires exactly one input structure")
+    pdb_path = Path(bound_inputs[0]["path"])
+    protein_chains: list[str] = []
+    het_resnames: list[str] = []
+    n_protein_atoms = 0
+    n_het_atoms = 0
+    for line in pdb_path.read_text(errors="replace").splitlines():
+        rec = line[:6]
+        if rec == "ATOM  ":
+            n_protein_atoms += 1
+            ch = line[21:22].strip() or "_"
+            if ch not in protein_chains:
+                protein_chains.append(ch)
+        elif rec == "HETATM":
+            n_het_atoms += 1
+            rn = line[17:20].strip()
+            if rn and rn not in het_resnames:
+                het_resnames.append(rn)
+    payload = {
+        "source": bound_inputs[0]["path"],
+        "source_sha256": bound_inputs[0]["sha256"],
+        "protein_chains": protein_chains,
+        "het_resnames": het_resnames,
+        "n_protein_atoms": n_protein_atoms,
+        "n_het_atoms": n_het_atoms,
+    }
+    out_file = out_dir / "structure_inventory.json"
+    out_file.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+    return [dict(path=str(out_file.resolve()), sha256=file_digest(out_file), role="structure_inventory.json")]
+
+
+def _op_protonation_audit(bound_inputs: list[dict], params: dict, out_dir: Path) -> list[dict]:
+    """Deterministic PROPKA + geometric protonation audit via barrier.protonation_audit."""
+    from ..barrier.protonation_audit import audit as _audit
+
+    prep_dir = params.get("prep_dir")
+    if not prep_dir:
+        raise ValueError("protonation_audit requires params['prep_dir']")
+    rep = _audit(
+        prep_dir,
+        ph=float(params.get("ph", 8.0)),
+        cofactor_resn=str(params.get("cofactor_resn", "ATP")),
+        substrate_resn=str(params.get("substrate_resn", "SUB")),
+        metal_resn=str(params.get("metal_resn", "MG")),
+        coords=params.get("coords"),
+    )
+    out_file = out_dir / "protonation_audit.json"
+    out_file.write_text(json.dumps(rep, indent=2, allow_nan=False) + "\n")
+    return [dict(path=str(out_file.resolve()), sha256=file_digest(out_file), role="protonation_audit.json")]
+
+
+def _op_barrier_prepare(bound_inputs: list[dict], params: dict, out_dir: Path) -> list[dict]:
+    """Deterministic barrier/MD parameterization via barrier.prepare.prepare."""
+    from ..barrier.prepare import prepare as _prepare
+
+    for req in ("cofold", "spec_path", "polarizabilities"):
+        if not params.get(req):
+            raise ValueError(f"barrier_prepare requires params[{req!r}]")
+    prep_out = out_dir / "prepared"
+    rep = _prepare(
+        params["cofold"],
+        prep_out,
+        params["spec_path"],
+        params["polarizabilities"],
+        ph=float(params.get("ph", 8.0)),
+        overrides=params.get("overrides"),
+        protonation_overrides=params.get("protonation_overrides"),
+        salt_molarity=float(params.get("salt_molarity", 0.15)),
+        water_model=str(params.get("water_model", "tip3p")),
+    )
+    out_file = out_dir / "preparation_summary.json"
+    out_file.write_text(json.dumps(rep, indent=2, allow_nan=False) + "\n")
+    return [dict(path=str(out_file.resolve()), sha256=file_digest(out_file), role="preparation_summary.json")]
+
+
+DETERMINISTIC_OPERATORS = {
+    "structure_inventory": _op_structure_inventory,
+    "protonation_audit": _op_protonation_audit,
+    "barrier_prepare": _op_barrier_prepare,
+}
+
+
+def run_deterministic_operator(operator_name, folder, inputs, params, authorize, *, cache_dir=None):
+    """Run a built-in deterministic, SHA-256-cached preparation operator instead of an ad-hoc LLM script."""
+    import hashlib
+    import shutil
+    import time
+
+    if operator_name not in DETERMINISTIC_OPERATORS:
+        raise ValueError(
+            f"Unsupported deterministic operator {operator_name!r}; "
+            f"choose from {sorted(DETERMINISTIC_OPERATORS)}"
+        )
+    bound = []
+    for item in inputs or []:
+        path = authorize(item["path"])
+        if file_digest(path) != item["sha256"]:
+            raise ValueError("Operator input changed")
+        bound.append(dict(path=str(path), sha256=item["sha256"], name=item.get("name") or path.name))
+
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "operator": operator_name,
+                "inputs": [(b["name"], b["sha256"]) for b in bound],
+                "params": params or {},
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
+
+    if cache_dir is not None:
+        cdir = Path(cache_dir) / operator_name / cache_key
+        cached_result = cdir / "result.json"
+        if cached_result.is_file():
+            saved = json.loads(cached_result.read_text())
+            copied_artifacts = []
+            valid_cache = True
+            for art in saved.get("artifacts", []):
+                src = Path(art["path"])
+                if not src.is_file() or file_digest(src) != art["sha256"]:
+                    valid_cache = False
+                    break
+                dst = folder / art["role"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied_artifacts.append(dict(path=str(dst.resolve()), sha256=art["sha256"], role=art["role"]))
+            if valid_cache:
+                result = dict(
+                    status="operator_complete_requires_review",
+                    operator=operator_name,
+                    cache_key=cache_key,
+                    cached=True,
+                    errors=[],
+                    artifacts=copied_artifacts,
+                    elapsed_seconds=time.monotonic() - started,
+                )
+                (folder / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+                return dict(artifact=str(folder / "result.json"), **result)
+
+    artifacts = DETERMINISTIC_OPERATORS[operator_name](bound, params or {}, folder)
+    result = dict(
+        status="operator_complete_requires_review",
+        operator=operator_name,
+        cache_key=cache_key,
+        cached=False,
+        errors=[],
+        artifacts=artifacts,
+        elapsed_seconds=time.monotonic() - started,
+    )
+    (folder / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    if cache_dir is not None:
+        cdir = Path(cache_dir) / operator_name / cache_key
+        cdir.mkdir(parents=True, exist_ok=True)
+        cached_arts = []
+        for art in artifacts:
+            dst = cdir / art["role"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(art["path"], dst)
+            cached_arts.append(dict(path=str(dst.resolve()), sha256=art["sha256"], role=art["role"]))
+        (cdir / "result.json").write_text(
+            json.dumps({**result, "artifacts": cached_arts}, indent=2, allow_nan=False) + "\n"
+        )
+    return dict(artifact=str(folder / "result.json"), **result)
