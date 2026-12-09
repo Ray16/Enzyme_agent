@@ -155,7 +155,7 @@ class ResourceSafetyCapsTest(unittest.TestCase):
              mock.patch.object(dc, "_acquire_gpus", return_value=["2"]), \
              mock.patch.object(dc, "_release_gpus") as release, \
              mock.patch.object(dc.subprocess, "run", side_effect=OSError("no such binary")):
-            res = dc.design_enzyme_with_disco(lengths=[100], num_seeds=1, run_dir=tmp)
+            res = dc.design_enzyme_with_disco(lengths=[100], num_seeds=1, wait=True, run_dir=tmp)
         self.assertEqual("error", res["status"])
         self.assertEqual(1, release.call_count)
 

@@ -83,20 +83,179 @@ def verify_outputs(out, job, candidate, expect):
     return True
 
 
+def _kabsch_rmsd(p: np.ndarray, q: np.ndarray) -> tuple[float, np.ndarray]:
+    """Return (RMSD, per-atom aligned distances) after Kabsch superposition of p onto q."""
+    if p.shape != q.shape or p.size == 0:
+        return float('nan'), np.array([], dtype=float)
+    pc = p - p.mean(axis=0)
+    qc = q - q.mean(axis=0)
+    h = pc.T @ qc
+    u, _s, vt = np.linalg.svd(h)
+    rot = vt.T @ u.T
+    if np.linalg.det(rot) < 0:
+        vt[-1, :] *= -1.0
+        rot = vt.T @ u.T
+    aligned = pc @ rot.T
+    dists = np.linalg.norm(aligned - qc, axis=1)
+    return float(np.sqrt(np.mean(dists ** 2))), dists
+
+
+def _tm_score_from_dists(dists: np.ndarray) -> float:
+    L = int(dists.size)
+    if L == 0:
+        return 0.0
+    d0 = max(0.5, 1.24 * ((L - 15) ** (1.0 / 3.0)) - 1.8) if L > 15 else 0.5
+    return float(np.mean(1.0 / (1.0 + (dists / d0) ** 2)))
+
+
+def _ca_coords(st, chain: str) -> dict[int, np.ndarray]:
+    coords: dict[int, np.ndarray] = {}
+    for r in st.residues:
+        if r.chain != chain:
+            continue
+        if 'CA' in r.atom_names:
+            idx = r.atom_names.index('CA')
+            coords[r.resnum] = r.xyz[idx]
+        elif r.xyz.shape[0] > 0:
+            coords[r.resnum] = r.xyz[0]
+    return coords
+
+
+def _pocket_resnums(st, chain: str, cutoff_A: float = 6.0) -> set[int]:
+    from ..structure import min_distance
+    if not st.components:
+        return set()
+    lig_xyz = np.vstack([c.xyz for c in st.components if c.xyz.size > 0])
+    return {
+        r.resnum for r in st.residues
+        if r.chain == chain and min_distance(r.xyz, lig_xyz) <= cutoff_A
+    }
+
+
+def _min_protein_ligand_distance(st, chain: str) -> float:
+    from ..structure import min_distance
+    prot_pts = [r.xyz for r in st.residues if r.chain == chain and r.xyz.size > 0]
+    lig_pts = [c.xyz for c in st.components if c.xyz.size > 0]
+    if not prot_pts or not lig_pts:
+        return float('inf')
+    return min_distance(np.vstack(prot_pts), np.vstack(lig_pts))
+
+
+def _confidence_metrics(model_path: Path, identifier: str, idx: int) -> dict[str, float]:
+    conf_path = model_path.parent / f'confidence_{identifier}_model_{idx}.json'
+    out: dict[str, float] = {}
+    if not conf_path.is_file():
+        return out
+    try:
+        data = json.loads(conf_path.read_text())
+    except (OSError, ValueError):
+        return out
+    for key in ('ligand_iptm', 'complex_plddt', 'iptm'):
+        val = data.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            out[key] = float(val)
+    pci = data.get('pair_chains_iptm')
+    if isinstance(pci, dict):
+        vals = []
+        for k1, sub in pci.items():
+            if isinstance(sub, dict):
+                for k2, v in sub.items():
+                    if k1 != k2 and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                        vals.append(float(v))
+        if vals:
+            out['min_pair_chains_iptm'] = min(vals)
+    return out
+
+
+def _model_validation_metrics(paths: list[Path], identifier: str, chain: str, ref_ca: dict[int, np.ndarray], pocket_rns: set[int]) -> dict:
+    from ..structure import load_structure
+    bb_rmsds, tm_scores, site_rmsds, min_dists = [], [], [], []
+    lig_iptms, pair_iptms, plddts = [], [], []
+    for i, p in enumerate(paths):
+        st = load_structure(p)
+        ca = _ca_coords(st, chain)
+        shared = sorted(set(ref_ca) & set(ca))
+        if shared:
+            P = np.asarray([ca[r] for r in shared], dtype=float)
+            Q = np.asarray([ref_ca[r] for r in shared], dtype=float)
+            rmsd, dists = _kabsch_rmsd(P, Q)
+            bb_rmsds.append(rmsd)
+            tm_scores.append(_tm_score_from_dists(dists))
+        site_shared = sorted(set(shared) & pocket_rns)
+        if len(site_shared) >= 3:
+            Ps = np.asarray([ca[r] for r in site_shared], dtype=float)
+            Qs = np.asarray([ref_ca[r] for r in site_shared], dtype=float)
+            s_rmsd, _ = _kabsch_rmsd(Ps, Qs)
+            site_rmsds.append(s_rmsd)
+        elif bb_rmsds:
+            site_rmsds.append(bb_rmsds[-1])
+        dmin = _min_protein_ligand_distance(st, chain)
+        if math.isfinite(dmin):
+            min_dists.append(dmin)
+        cm = _confidence_metrics(p, identifier, i)
+        if 'ligand_iptm' in cm:
+            lig_iptms.append(cm['ligand_iptm'])
+        if 'min_pair_chains_iptm' in cm:
+            pair_iptms.append(cm['min_pair_chains_iptm'])
+        if 'complex_plddt' in cm:
+            plddts.append(cm['complex_plddt'])
+
+    bb_mean = float(np.mean(bb_rmsds)) if bb_rmsds else float('nan')
+    tm_mean = float(np.mean(tm_scores)) if tm_scores else float('nan')
+    site_mean = float(np.mean(site_rmsds)) if site_rmsds else float('nan')
+    min_dist = float(min(min_dists)) if min_dists else float('inf')
+    has_clash = int(min_dist < 2.0)
+    n_ca = len(ref_ca)
+    fold_ok = int(
+        math.isfinite(bb_mean)
+        and bb_mean <= 2.5
+        and (n_ca < 15 or (math.isfinite(tm_mean) and tm_mean >= 0.7))
+    )
+    return {
+        'backbone_rmsd_A': round(bb_mean, 4) if math.isfinite(bb_mean) else None,
+        'tm_score_approx': round(tm_mean, 4) if math.isfinite(tm_mean) else None,
+        'active_site_rmsd_A': round(site_mean, 4) if math.isfinite(site_mean) else None,
+        'min_protein_ligand_dist_A': round(min_dist, 4) if math.isfinite(min_dist) else None,
+        'has_steric_clash': has_clash,
+        'fold_preserved': fold_ok,
+        'passes_anti_hallucination': int(fold_ok == 1 and has_clash == 0),
+        'ligand_iptm_mean': round(float(np.mean(lig_iptms)), 4) if lig_iptms else None,
+        'min_pair_chains_iptm_mean': round(float(np.mean(pair_iptms)), 4) if pair_iptms else None,
+        'complex_plddt_mean': round(float(np.mean(plddts)), 4) if plddts else None,
+    }
+
+
 def evaluate(manifest_path, n_bootstrap=2000):
     m=json.loads(Path(manifest_path).read_text());out=Path(m['output_dir'])
     specs=json.loads((out/'evaluation.json').read_text())
     candidates={c['id']:c for c in m['candidates']}
-    poses={}; counts={}; errors={}
+    from ..structure import load_structure
+    ref_info = {}
+    for cid, c in candidates.items():
+        chain = c['protein_chain']
+        ref_ca: dict[int, np.ndarray] = {}
+        pocket_rns: set[int] = set()
+        sp = c.get('structure_path')
+        if sp and Path(sp).is_file():
+            try:
+                ref_st = load_structure(sp)
+                ref_ca = _ca_coords(ref_st, chain)
+                pocket_rns = _pocket_resnums(ref_st, chain)
+            except (OSError, ValueError):
+                pass
+        ref_info[cid] = (ref_ca, pocket_rns)
+    poses={}; val_metrics={}; counts={}; errors={}
     for job in m['jobs']:
         paths=prediction_paths(out,job['id'],m['n_samples'])
         if paths is None:continue
         try:
-            from ..structure import load_structure
+            chain = candidates[job['candidate']]['protein_chain']
             for p in paths:
-                if load_structure(p).sequence(candidates[job['candidate']]['protein_chain'])!=job['sequence']:
+                if load_structure(p).sequence(chain)!=job['sequence']:
                     raise ValueError('Predicted sequence differs from requested variant')
             poses[job['id']]=np.array([geometry(p,specs[job['candidate']]) for p in paths])
+            ref_ca, pocket_rns = ref_info[job['candidate']]
+            val_metrics[job['id']] = _model_validation_metrics(paths, job['id'], chain, ref_ca, pocket_rns)
         except (ValueError,OSError) as e:errors[job['id']]=str(e)
     rows=[];raw=[]
     rng=np.random.default_rng(m['seed'])
@@ -108,6 +267,7 @@ def evaluate(manifest_path, n_bootstrap=2000):
         elif key in poses:
             x=poses[key];s=summarize(x)
             row.update(status='awaiting_matched_wt',n_models=len(x),angle_deg=float(s[0]),harmonic_distance_A=float(s[1]))
+            row.update(val_metrics.get(key, {}))
             for i,(d,a) in enumerate(x):raw.append({'id':key,'sample':i,'distance_A':d,'angle_deg':a})
             if wt in poses:
                 ref=poses[wt];delta=s-summarize(ref)

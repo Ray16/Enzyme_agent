@@ -636,8 +636,17 @@ def check_de_novo_design_readiness() -> dict:
         },
         "timeout_s": {
             "type": "integer",
-            "description": "Wall-clock budget for the whole pipeline, in seconds.",
+            "description": "Wall-clock budget for the whole pipeline, in seconds (used when wait=true).",
             "default": config.APNOVO_TIMEOUT,
+        },
+        "wait": {
+            "type": "boolean",
+            "description": (
+                "If false (default), launches asynchronously via Popen and returns immediately "
+                "with status='running'; poll with get_de_novo_design_status. If true, blocks "
+                "until completion."
+            ),
+            "default": False,
         },
         "run_dir": {"type": "string", "description": "Agent run directory (injected)."},
     },
@@ -665,6 +674,7 @@ def design_de_novo_enzyme(
     only_stage: str = "",
     campaign_name: str = "denovo",
     timeout_s: int = config.APNOVO_TIMEOUT,
+    wait: bool = False,
     run_dir: str | None = None,
 ) -> dict:
     """Run an AP Novo design campaign on reserved GPUs and summarize the designs."""
@@ -839,6 +849,78 @@ def design_de_novo_enzyme(
     cmds = [cmd + ([f"--only_stage={st}"] if st else []) for st in stage_plan]
 
     env = _subprocess_env(gpus)
+    if not wait:
+        log_path = campaign_dir / "async_runner.log"
+        state_path = campaign_dir / "state.json"
+        import shlex as _shlex
+        script_lines = ["#!/usr/bin/env bash", "set -uo pipefail", "rc=0"]
+        for sub_cmd in cmds:
+            script_lines.append(" ".join(_shlex.quote(str(x)) for x in sub_cmd) + " || rc=$?")
+            script_lines.append("if [ $rc -ne 0 ]; then break; fi" if len(cmds) > 1 else ":")
+        if gpus:
+            gpu_cmd = getattr(config, "GPU_RESERVE", "gpu_reserve")
+            for g in gpus:
+                script_lines.append(
+                    f"{_shlex.quote(str(gpu_cmd))} release {_shlex.quote(str(g))} >/dev/null 2>&1 || true"
+                )
+        script_lines.append("exit $rc")
+        runner_sh = campaign_dir / "run_async.sh"
+        runner_sh.write_text("\n".join(script_lines) + "\n")
+        runner_sh.chmod(0o755)
+        try:
+            with log_path.open("w") as log_fh:
+                proc = subprocess.Popen(
+                    ["bash", str(runner_sh)],
+                    stdout=log_fh, stderr=subprocess.STDOUT,
+                    env=env, cwd=config.APNOVO_DIR,
+                    start_new_session=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            _release_gpus(gpus)
+            return {
+                "status": "error",
+                "summary": f"Failed to launch async AP Novo job: {exc}",
+                "data": {"campaign_dir": str(campaign_dir), "cmds": cmds},
+                "suggestions": ["Check that APNOVO_PYTHON points at the AP Novo venv."],
+            }
+        try:
+            start_ticks = _runtime.process_start_ticks(proc.pid)
+        except OSError:
+            start_ticks = ""
+        state = {
+            "status": "running",
+            "pid": proc.pid,
+            "start_ticks": start_ticks,
+            "host": _runtime.short_hostname(),
+            "gpus": gpus,
+            "campaign_dir": str(campaign_dir),
+            "manifest_path": str(manifest_path),
+            "log_path": str(log_path),
+            "started_at": time.time(),
+            "provenance": manifest.get("provenance"),
+        }
+        _runtime.atomic_write_json(state_path, state)
+        return {
+            "status": "running",
+            "summary": (
+                f"Launched asynchronous AP Novo campaign '{slug}' (pid={proc.pid}, "
+                f"gpus={gpus or ['cpu']}); poll with get_de_novo_design_status."
+            ),
+            "data": {
+                "job_dir": str(campaign_dir),
+                "campaign_dir": str(campaign_dir),
+                "manifest_path": str(manifest_path),
+                "state_path": str(state_path),
+                "log_path": str(log_path),
+                "pid": proc.pid,
+                "gpus_used": gpus,
+                "status_tool": "get_de_novo_design_status",
+            },
+            "suggestions": [
+                f"Call get_de_novo_design_status(job_dir='{campaign_dir}') to check completion.",
+            ],
+        }
+
     started = time.time()
     rc, stdout, stderr, timed_out = 0, "", "", False
     try:
@@ -1017,4 +1099,97 @@ def summarize_de_novo_campaign(campaign_dir: str, max_rows: int = 50) -> dict:
             "completed_stages": index.get("completed_stages"),
         },
         "suggestions": [],
+    }
+
+
+@tool(
+    description=(
+        "Inspect the status of an asynchronous AlphaProtein Novo design job launched "
+        "with design_de_novo_enzyme(wait=false). Checks process liveness via /proc "
+        "start_ticks and summarizes landed artifacts when finished."
+    ),
+    category="structure",
+    parallel_safe=True,
+    params={
+        "job_dir": {
+            "type": "string",
+            "description": "Campaign/job directory returned by design_de_novo_enzyme.",
+        },
+        "max_rows": {
+            "type": "integer",
+            "description": "Maximum evaluation rows to return once complete.",
+            "default": 50,
+        },
+    },
+)
+def get_de_novo_design_status(job_dir: str, max_rows: int = 50) -> dict:
+    """Poll an asynchronous AP Novo job without blocking or reserving a GPU."""
+    d = Path(job_dir).expanduser()
+    state_path = d / "state.json"
+    if not d.is_dir():
+        return {
+            "status": "error",
+            "summary": f"No such AP Novo job directory: {d}",
+            "data": None,
+            "suggestions": ["Pass the job_dir returned by design_de_novo_enzyme."],
+        }
+    state = {}
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            state = {}
+    pid = state.get("pid")
+    ticks = state.get("start_ticks") or ""
+    alive = bool(pid and ticks and _runtime.is_process_alive(int(pid), str(ticks)))
+    counts = _collect_designs(d)
+    rows, n_rows = _read_eval_summary(d, max_rows=max_rows)
+    if alive:
+        return {
+            "status": "running",
+            "summary": (
+                f"AP Novo job '{d.name}' is still running (pid={pid}; "
+                f"{counts['generated']} generated, {counts['folded']} folded so far)."
+            ),
+            "data": {
+                "job_dir": str(d),
+                "campaign_dir": str(d),
+                "pid": pid,
+                "artifact_counts": counts,
+                "status_tool": "get_de_novo_design_status",
+            },
+            "suggestions": ["Poll again later; do not relaunch while running."],
+        }
+    if any(counts.values()):
+        return {
+            "status": "success",
+            "summary": (
+                f"AP Novo job '{d.name}' finished: {counts['generated']} generated, "
+                f"{counts['resequenced']} resequenced, {counts['folded']} folded, {n_rows} evaluated."
+            ),
+            "data": {
+                "job_dir": str(d),
+                "campaign_dir": str(d),
+                "artifact_counts": counts,
+                "evaluation_rows": rows,
+                "n_evaluated": n_rows,
+                "provenance": state.get("provenance"),
+            },
+            "suggestions": [],
+        }
+    log_tail = ""
+    log_path = d / "async_runner.log"
+    if log_path.is_file():
+        log_tail = log_path.read_text(errors="replace")[-1200:]
+    return {
+        "status": "error",
+        "summary": f"AP Novo job '{d.name}' exited without producing design artifacts.",
+        "data": {
+            "job_dir": str(d),
+            "campaign_dir": str(d),
+            "artifact_counts": counts,
+            "stage_logs": _stage_log_tail(d),
+            "log_tail": log_tail,
+        },
+        "suggestions": ["Inspect async_runner.log and stage_logs before retrying."],
     }

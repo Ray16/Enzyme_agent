@@ -110,6 +110,37 @@ def external_partition_claims_live(out,claimed):
     except (OSError,ValueError,KeyError,TypeError):return False
 
 
+_FATAL_SLOT_MARKERS = (
+    'circuit_break',
+    'CIRCUIT_BREAK',
+    'CUDA out of memory',
+    'CUDA error',
+    'CUBLAS_STATUS',
+    'NCCL',
+    'Device-side assert',
+    'uncorrectable ECC',
+    'preflight did not pass',
+)
+
+
+def _is_fatal_slot_log(text: str) -> bool:
+    """Return True only for fatal hardware/circuit-break worker failures, not arbitrary tracebacks."""
+    return any(marker in text for marker in _FATAL_SLOT_MARKERS)
+
+
+def _msa_producer_live(out: Path) -> bool:
+    """Check whether a launched MSA producer process is still alive; False if no launcher file exists."""
+    launch_path = out / 'msa_launch.json'
+    if not launch_path.is_file():
+        return False
+    try:
+        producer = json.loads(launch_path.read_text())
+        fields = Path(f"/proc/{producer['pid']}/stat").read_text().split()
+        return fields[21] == producer['start_ticks'] and fields[2] != 'Z'
+    except (OSError, ValueError, KeyError, IndexError):
+        return False
+
+
 def coordinate(config_path):
     cfg=json.loads(Path(config_path).read_text());mp=Path(cfg['manifest']);m=json.loads(mp.read_text());out=Path(m['output_dir'])
     (out/'fleet_logs').mkdir(exist_ok=True)
@@ -137,7 +168,7 @@ def coordinate(config_path):
                     else:
                         r['exited']=time.time()
                         text=Path(r['log']).read_text() if Path(r['log']).exists() else ''
-                        if 'Traceback' in text or 'circuit_break' in text or 'CIRCUIT_BREAK' in text:
+                        if _is_fatal_slot_log(text):
                             slot=f"{host}:{r['gpu']}"
                             if slot not in state['disabled_slots']:state['disabled_slots'].append(slot)
             completed=[];ready=[];pending=[];terminal=[];claimed=[]
@@ -201,11 +232,7 @@ def coordinate(config_path):
                         time.sleep(30)
                         continue
                     state['status']='requires_failure_or_claim_review';atomic_json(state_path,state);return
-                producer=json.loads((out/'msa_launch.json').read_text())
-                try:
-                    fields=Path(f"/proc/{producer['pid']}/stat").read_text().split()
-                    msa_live=fields[21]==producer['start_ticks'] and fields[2]!='Z'
-                except OSError:msa_live=False
+                msa_live = _msa_producer_live(out)
                 if not msa_live and not (out/'msa_complete.json').exists():
                     state['status']='msa_producer_stopped';atomic_json(state_path,state);return
             if ready and not active and len(state['disabled_slots'])>=cfg['max_workers']:

@@ -185,7 +185,7 @@ class TestGpuDiscipline(unittest.TestCase):
              mock.patch.object(dc.subprocess, "run", side_effect=fake_run):
             out = dc.design_enzyme_with_disco(
                 ligands=[{"ccd_code": "ATP"}], lengths=[150], num_seeds=1,
-                campaign_name="camp", run_dir=str(tmp),
+                campaign_name="camp", wait=True, run_dir=str(tmp),
             )
         captured["released"] = release.call_args[0][0] if release.called else None
         return out, captured

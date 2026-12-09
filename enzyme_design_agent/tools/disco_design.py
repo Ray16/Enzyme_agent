@@ -437,8 +437,17 @@ def check_disco_design_readiness() -> dict:
         },
         "timeout_s": {
             "type": "integer",
-            "description": "Wall-clock budget for the whole campaign, in seconds.",
+            "description": "Wall-clock budget for the whole campaign, in seconds (used when wait=true).",
             "default": config.DISCO_TIMEOUT,
+        },
+        "wait": {
+            "type": "boolean",
+            "description": (
+                "If false (default), launches asynchronously via Popen and returns immediately "
+                "with status='running'; poll with get_disco_design_status. If true, blocks "
+                "until completion."
+            ),
+            "default": False,
         },
         "run_dir": {"type": "string", "description": "Agent run directory (injected)."},
     },
@@ -452,6 +461,7 @@ def design_enzyme_with_disco(
     output_format: str = "",
     campaign_name: str = "disco",
     timeout_s: int = config.DISCO_TIMEOUT,
+    wait: bool = False,
     run_dir: str | None = None,
 ) -> dict:
     """Run a DISCO ligand-conditioned design campaign on one reserved GPU."""
@@ -541,6 +551,77 @@ def design_enzyme_with_disco(
         cmd.append("output_format=null")
 
     env = _subprocess_env(gpus, run_dir, use_fast)
+    if not wait:
+        import shlex as _shlex
+        log_path = campaign_dir / "async_runner.log"
+        state_path = campaign_dir / "state.json"
+        runner_sh = campaign_dir / "run_async.sh"
+        gpu_cmd = getattr(config, "GPU_RESERVE", "gpu_reserve")
+        script_lines = [
+            "#!/usr/bin/env bash",
+            "set -uo pipefail",
+            "rc=0",
+            " ".join(_shlex.quote(str(x)) for x in cmd) + " || rc=$?",
+            f"{_shlex.quote(str(gpu_cmd))} release {_shlex.quote(str(gpus[0]))} >/dev/null 2>&1 || true",
+            "exit $rc",
+        ]
+        runner_sh.write_text("\n".join(script_lines) + "\n")
+        runner_sh.chmod(0o755)
+        try:
+            with log_path.open("w") as log_fh:
+                proc = subprocess.Popen(
+                    ["bash", str(runner_sh)],
+                    stdout=log_fh, stderr=subprocess.STDOUT,
+                    env=env, cwd=config.DISCO_DIR,
+                    start_new_session=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            _release_gpus(gpus)
+            return {
+                "status": "error",
+                "summary": f"Failed to launch async DISCO job: {exc}",
+                "data": {"campaign_dir": str(campaign_dir), "cmd": cmd},
+                "suggestions": ["Check that DISCO_PYTHON points at the DISCO venv."],
+            }
+        try:
+            start_ticks = _runtime.process_start_ticks(proc.pid)
+        except OSError:
+            start_ticks = ""
+        state = {
+            "status": "running",
+            "pid": proc.pid,
+            "start_ticks": start_ticks,
+            "host": _runtime.short_hostname(),
+            "gpu": gpus[0],
+            "campaign_dir": str(campaign_dir),
+            "dump_dir": str(dump_dir),
+            "input_json": str(input_json),
+            "log_path": str(log_path),
+            "started_at": time.time(),
+            "provenance": _runtime.backend_provenance(config.DISCO_DIR, config.DISCO_CHECKPOINT),
+        }
+        _runtime.atomic_write_json(state_path, state)
+        return {
+            "status": "running",
+            "summary": (
+                f"Launched asynchronous DISCO campaign '{slug}' (pid={proc.pid}, "
+                f"gpu={gpus[0]}); poll with get_disco_design_status."
+            ),
+            "data": {
+                "job_dir": str(campaign_dir),
+                "campaign_dir": str(campaign_dir),
+                "dump_dir": str(dump_dir),
+                "state_path": str(state_path),
+                "log_path": str(log_path),
+                "pid": proc.pid,
+                "gpu_used": gpus[0],
+                "status_tool": "get_disco_design_status",
+            },
+            "suggestions": [
+                f"Call get_disco_design_status(job_dir='{campaign_dir}') to check completion.",
+            ],
+        }
+
     started = time.time()
     rc, stdout, stderr, timed_out = 0, "", "", False
     try:
@@ -694,4 +775,99 @@ def summarize_disco_campaign(campaign_dir: str, max_rows: int = 60) -> dict:
             "designs": rows,
         },
         "suggestions": [],
+    }
+
+
+@tool(
+    description=(
+        "Inspect the status of an asynchronous DISCO design job launched with "
+        "design_enzyme_with_disco(wait=false). Checks process liveness via /proc "
+        "start_ticks and collects validated sequences/PDBs when finished."
+    ),
+    category="structure",
+    parallel_safe=True,
+    params={
+        "job_dir": {
+            "type": "string",
+            "description": "Campaign/job directory returned by design_enzyme_with_disco.",
+        },
+        "max_rows": {
+            "type": "integer",
+            "description": "Maximum per-design rows to return once complete.",
+            "default": 60,
+        },
+    },
+)
+def get_disco_design_status(job_dir: str, max_rows: int = 60) -> dict:
+    """Poll an asynchronous DISCO job without blocking or reserving a GPU."""
+    d = Path(job_dir).expanduser()
+    if not d.is_dir():
+        return {
+            "status": "error",
+            "summary": f"No such DISCO job directory: {d}",
+            "data": None,
+            "suggestions": ["Pass the job_dir returned by design_enzyme_with_disco."],
+        }
+    state_path = d / "state.json"
+    state = {}
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            state = {}
+    pid = state.get("pid")
+    ticks = state.get("start_ticks") or ""
+    alive = bool(pid and ticks and _runtime.is_process_alive(int(pid), str(ticks)))
+    dump_dir = d / "output" if (d / "output").is_dir() else d
+    rows, n_designs, n_errors = _collect_designs(dump_dir, max_rows=max_rows)
+    if alive:
+        return {
+            "status": "running",
+            "summary": (
+                f"DISCO job '{d.name}' is still running (pid={pid}; "
+                f"{n_designs} valid design(s), {n_errors} error(s) so far)."
+            ),
+            "data": {
+                "job_dir": str(d),
+                "campaign_dir": str(d),
+                "dump_dir": str(dump_dir),
+                "pid": pid,
+                "n_designs": n_designs,
+                "n_errors": n_errors,
+                "status_tool": "get_disco_design_status",
+            },
+            "suggestions": ["Poll again later; do not relaunch while running."],
+        }
+    if n_designs:
+        return {
+            "status": "success",
+            "summary": f"DISCO job '{d.name}' finished: {n_designs} design(s), {n_errors} error(s).",
+            "data": {
+                "job_dir": str(d),
+                "campaign_dir": str(d),
+                "dump_dir": str(dump_dir),
+                "n_designs": n_designs,
+                "n_errors": n_errors,
+                "designs": rows,
+                "provenance": state.get("provenance"),
+            },
+            "suggestions": [],
+        }
+    log_tail = ""
+    log_path = d / "async_runner.log"
+    if log_path.is_file():
+        log_tail = log_path.read_text(errors="replace")[-1200:]
+    return {
+        "status": "error",
+        "summary": f"DISCO job '{d.name}' exited with no valid designs ({n_errors} error(s)).",
+        "data": {
+            "job_dir": str(d),
+            "campaign_dir": str(d),
+            "dump_dir": str(dump_dir),
+            "n_designs": 0,
+            "n_errors": n_errors,
+            "errors": _error_tail(dump_dir),
+            "log_tail": log_tail,
+        },
+        "suggestions": ["Inspect async_runner.log and ERR/ files before retrying."],
     }

@@ -320,7 +320,7 @@ class TestGpuDiscipline(unittest.TestCase):
              mock.patch.object(dd.subprocess, "run", side_effect=fake_run):
             out = dd.design_de_novo_enzyme(
                 motif_cif_path=str(_motif_cif(tmp)),
-                motif_str="A1/B1", num_gpus=2, resequence=False, run_dir=str(tmp),
+                motif_str="A1/B1", num_gpus=2, resequence=False, wait=True, run_dir=str(tmp),
             )
         captured["released"] = release.call_args[0][0] if release.called else None
         return out, captured
@@ -370,7 +370,7 @@ class TestGpuDiscipline(unittest.TestCase):
                      mock.patch.object(dd.subprocess, "run", side_effect=fake_run):
                     out = dd.design_de_novo_enzyme(
                         motif_cif_path=str(_motif_cif(tmp)), motif_str="A1/B1",
-                        only_stage=stage, resequence=False, run_dir=str(tmp),
+                        only_stage=stage, resequence=False, wait=True, run_dir=str(tmp),
                     )
                 acq.assert_not_called()
                 self.assertEqual(out["status"], "success")
@@ -390,7 +390,7 @@ class TestGpuDiscipline(unittest.TestCase):
                 for stage in ("", "generation", "folding"):
                     out = dd.design_de_novo_enzyme(
                         motif_cif_path=str(_motif_cif(tmp)), motif_str="A1/B1",
-                        only_stage=stage, resequence=False, run_dir=str(tmp),
+                        only_stage=stage, resequence=False, wait=True, run_dir=str(tmp),
                     )
                     self.assertEqual(out["status"], "error")
                     self.assertIn("No free GPU", out["summary"])
@@ -605,7 +605,7 @@ class TestStagePlan(unittest.TestCase):
              mock.patch.object(dd.subprocess, "run", side_effect=fake_run):
             dd.design_de_novo_enzyme(
                 motif_cif_path=str(_motif_cif(tmp)),
-                motif_str="A1/B1", run_dir=str(tmp), **kwargs)
+                motif_str="A1/B1", wait=True, run_dir=str(tmp), **kwargs)
         return seen
 
     def test_no_folding_requested_means_folding_is_never_invoked(self):

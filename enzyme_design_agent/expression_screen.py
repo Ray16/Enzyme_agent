@@ -248,9 +248,28 @@ def add_netsolp(records, rows, out, directory, python, threads=2):
     for row in rows:row.update(NetSolP_solubility=None,NetSolP_usability=None,NetSolP_note='Not assessed')
     if not script.exists() or not all(p.exists() for p in required):
         provenance['reason']='Installed predictor script/models unavailable';return provenance
-    if any(len(r['sequence'])>1022 for r in records):
-        provenance['reason']='NetSolP truncates sequences above 1022 aa; this wrapper declines truncated predictions';return provenance
-    fasta=out/'netsolp_input.fasta';fasta.write_text(''.join(f">{r['id']}\n{r['sequence']}\n" for r in records))
+    eligible = []
+    skipped_ids = []
+    for r in records:
+        if len(r['sequence']) > 1022:
+            skipped_ids.append(r['id'])
+        else:
+            eligible.append(r)
+    skipped_set = set(skipped_ids)
+    for row in rows:
+        if row['id'] in skipped_set:
+            row.update(
+                NetSolP_solubility=None,
+                NetSolP_usability=None,
+                NetSolP_note='Skipped: sequence length exceeds NetSolP 1022 aa limit',
+            )
+    if skipped_ids:
+        provenance['skipped_over_1022_aa'] = skipped_ids
+    if not eligible:
+        provenance['reason'] = 'All sequences exceed NetSolP 1022 aa limit; skipped without truncation'
+        (out/'netsolp_provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')
+        return provenance
+    fasta=out/'netsolp_input.fasta';fasta.write_text(''.join(f">{r['id']}\n{r['sequence']}\n" for r in eligible))
     output=out/'netsolp_predictions.csv'
     env=os.environ.copy()
     for key in ['OMP_NUM_THREADS','OMP_THREAD_LIMIT','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS','NUMEXPR_NUM_THREADS']:env[key]=str(threads)
@@ -262,8 +281,8 @@ def add_netsolp(records, rows, out, directory, python, threads=2):
             subprocess.run(command,cwd=directory,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=900,check=True)
         predictions=list(csv.DictReader(output.open()))
         by_id={p['sid']:p for p in predictions}
-        if len(predictions)!=len(records) or set(by_id)!={r['id'] for r in records}:raise ValueError('NetSolP returned missing/duplicate/unexpected IDs')
-        sequences={r['id']:r['sequence'] for r in records}
+        if len(predictions)!=len(eligible) or set(by_id)!={r['id'] for r in eligible}:raise ValueError('NetSolP returned missing/duplicate/unexpected IDs')
+        sequences={r['id']:r['sequence'] for r in eligible}
         values={}
         for ident,prediction in by_id.items():
             if prediction.get('fasta')!=sequences[ident]:raise ValueError('NetSolP output protein mismatch')
@@ -271,8 +290,9 @@ def add_netsolp(records, rows, out, directory, python, threads=2):
             if not all(0<=v<=1 for v in scores):raise ValueError('Invalid predictor score')
             values[ident]=scores
         for row in rows:
-            row.update(NetSolP_solubility=values[row['id']][0],NetSolP_usability=values[row['id']][1],
-                NetSolP_note='Published predictor score; not a measured expression yield')
+            if row['id'] in values:
+                row.update(NetSolP_solubility=values[row['id']][0],NetSolP_usability=values[row['id']][1],
+                    NetSolP_note='Published predictor score; not a measured expression yield')
         provenance.update(status='complete',input_sha256=sha(fasta.read_text()),
             predictor_code_sha256=sha(script.read_text()),
             model_sha256={p.name:file_sha(p) for p in required})

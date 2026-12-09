@@ -115,6 +115,10 @@ CAP_LIST_KEYS = {
     "genes": 3, "papers": config.PAPER_LIST_CAP,
     "results": config.RESULTS_LIST_CAP, "entries": config.RESULTS_LIST_CAP,
     "hits": config.RESULTS_LIST_CAP, "reasoning": 3, "authors": 3,
+    # Design-agent list keys capped to prevent 20KB mid-JSON truncation.
+    "positions": 30, "contacts": 30, "collapsed_contacts": 30,
+    "summary_rows": 30, "geometry_rows": 30, "evaluation_rows": 30,
+    "designs": 30,
 }
 
 

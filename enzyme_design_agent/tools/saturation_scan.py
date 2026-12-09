@@ -162,6 +162,7 @@ def scan_design_pocket(
     if excluded:
         summary += f"; {len(excluded)} component(s) excluded as off-site"
 
+    max_inline = 30
     return {
         "status": "success",
         "summary": summary,
@@ -173,7 +174,8 @@ def scan_design_pocket(
             "excluded_components": excluded,
             "n_positions": len(pocket.positions),
             "positions_by_membership": by_membership,
-            "positions": rows,
+            "positions": rows[:max_inline],
+            "positions_truncated": len(rows) > max_inline,
             "positions_tsv": str(tsv),
         },
         "suggestions": [

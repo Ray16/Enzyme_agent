@@ -106,8 +106,10 @@ def _build_design_context(
 #: strategy before the agent actually chooses one.
 _STRATEGY_BY_TOOL = {
     "design_de_novo_enzyme": "generative",
+    "get_de_novo_design_status": "generative",
     "summarize_de_novo_campaign": "generative",
     "design_enzyme_with_disco": "generative",
+    "get_disco_design_status": "generative",
     "summarize_disco_campaign": "generative",
     "design_enzyme_with_genzyme": "generative",
     "get_genzyme_design_status": "generative",
@@ -118,6 +120,15 @@ _STRATEGY_BY_TOOL = {
     "prepare_saturation_campaign": "redesign",
     "summarize_saturation_campaign": "redesign",
 }
+
+_ASYNC_STATUS_TOOLS = frozenset({
+    "get_genzyme_design_status",
+    "get_rfd4_design_status",
+    "get_de_novo_design_status",
+    "get_disco_design_status",
+    "summarize_de_novo_campaign",
+    "summarize_disco_campaign",
+})
 
 
 _VALID_DESIGN_HANDOFF_KINDS = frozenset({
@@ -228,14 +239,20 @@ def _count_designs(name: str, result: dict, counted_jobs: set[str]) -> int:
         return int(counts.get("generated") or data.get("num_designs") or 0)
     if name == "design_enzyme_with_disco":
         return int(data.get("n_designs") or 0)
-    if name in ("get_genzyme_design_status", "get_rfd4_design_status"):
-        job_key = f"{name}:{data.get('manifest') or data.get('job_dir') or ''}"
+    if name in ("get_genzyme_design_status", "get_rfd4_design_status",
+                "get_de_novo_design_status", "get_disco_design_status"):
+        job_key = f"{name}:{data.get('manifest') or data.get('job_dir') or data.get('campaign_dir') or ''}"
         if job_key in counted_jobs:
             return 0
         designs = data.get("designs") or []
         if designs:
             counted_jobs.add(job_key)
             return len(designs)
+        counts = data.get("artifact_counts") or {}
+        n_gen = int(counts.get("generated") or data.get("n_designs") or 0)
+        if n_gen > 0:
+            counted_jobs.add(job_key)
+            return n_gen
         return 0
     if name == "build_saturation_library":
         return int(data.get("n_variants") or 0)
@@ -276,6 +293,7 @@ class EnzymeDesignAgent:
         self.tools_used: list[str] = []
         self.designs = 0
         self._counted_jobs: set[str] = set()
+        self._pending_async_jobs: dict[str, dict] = {}
         self._source_handoff: dict | None = None
         self._strategy_decision: dict | None = None
         self._artifact_paths: list[str] = []
@@ -336,6 +354,24 @@ class EnzymeDesignAgent:
                     self.strategy = "both"
                     self._event("strategy_selected", strategy="both", via=name)
             self.designs += _count_designs(name, result, self._counted_jobs)
+            res_status = result.get("status")
+            res_data = result.get("data") if isinstance(result.get("data"), dict) else {}
+            job_loc = str(res_data.get("job_dir") or res_data.get("campaign_dir") or "").strip()
+            if res_status == "running" and job_loc:
+                self._pending_async_jobs[job_loc] = {
+                    "tool": name,
+                    "job_dir": job_loc,
+                    "status_tool": res_data.get("status_tool"),
+                    "iteration": iteration,
+                }
+            elif name in _ASYNC_STATUS_TOOLS and res_status in ("success", "error", "completed", "failed"):
+                if job_loc and job_loc in self._pending_async_jobs:
+                    self._pending_async_jobs.pop(job_loc, None)
+                else:
+                    # Also match by argument job_dir/campaign_dir if provided
+                    arg_loc = str(args.get("job_dir") or args.get("campaign_dir") or "").strip()
+                    if arg_loc:
+                        self._pending_async_jobs.pop(arg_loc, None)
 
         self._save_artifact(name, args, result, iteration)
         return result
@@ -446,6 +482,20 @@ class EnzymeDesignAgent:
                         n_tool_calls=len(tool_calls or []), has_text=bool(text))
 
             if not tool_calls:
+                if self._pending_async_jobs:
+                    if not finalizing and iteration < self.max_iterations - FINALIZATION_RESERVE:
+                        pending_desc = ", ".join(
+                            f"{j.get('tool')} ({j.get('status_tool') or 'status tool'} on {j.get('job_dir')})"
+                            for j in self._pending_async_jobs.values()
+                        )
+                        messages.append({"role": "user", "content": (
+                            f"Async design job(s) are still pending: {pending_desc}. "
+                            "Poll their status tool(s) before concluding, or report that jobs "
+                            "remain in progress."
+                        )})
+                        continue
+                    return self._finish(messages, usage, text or "",
+                                        status="pending_async_jobs", iterations=iteration)
                 if finalizing or iteration > 1:
                     return self._finish(messages, usage, text or "",
                                         status="completed", iterations=iteration)
@@ -544,6 +594,7 @@ class EnzymeDesignAgent:
             "tools_used": self.tools_used,
             "source_handoff": self._source_handoff,
             "strategy_decision": self._strategy_decision,
+            "pending_async_jobs": list(self._pending_async_jobs.values()),
             "artifacts": list(self._artifact_paths),
             "tokens": usage.to_dict(),
         }
