@@ -547,7 +547,7 @@ def extract_target_bond_type(target_reaction_type: str) -> dict:
     bond_keywords = [
         ("thioester", ("thioester",)),
         ("phosphoester", ("phosphoester",)),
-        ("phosphodiester", ("phosphoester",)),
+        ("phosphodiester", ("phosphodiester",)),
         ("glycosidic", ("glycosidic",)),
         ("disulfide", ("S-S",)),
         ("peptide", ("peptide",)),
@@ -709,6 +709,10 @@ def check_bond_type_mismatch(
         expanded_target |= {"amide", "C-N"}
     if "amide" in expanded_enzyme or "C-N" in expanded_enzyme:
         expanded_enzyme |= {"amide", "C-N"}
+    if "phosphoester" in expanded_target or "phosphodiester" in expanded_target:
+        expanded_target |= {"phosphoester", "phosphodiester"}
+    if "phosphoester" in expanded_enzyme or "phosphodiester" in expanded_enzyme:
+        expanded_enzyme |= {"phosphoester", "phosphodiester"}
 
     if not (expanded_enzyme & expanded_target):
         enzyme_str = ", ".join(sorted(enzyme_bonds))

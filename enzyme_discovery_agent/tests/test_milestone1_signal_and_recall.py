@@ -119,7 +119,7 @@ class TestMilestone1SignalAndRecall(unittest.TestCase):
 
         self.assertEqual(EC_BOND_TYPE_MAP[(6, 5)]["bond_type"], "phosphoester")
         target = extract_target_bond_type("phosphodiester hydrolysis")
-        self.assertIn("phosphoester", target["bond_types"])
+        self.assertIn("phosphodiester", target["bond_types"])
         enzyme = classify_reaction_chemistry(["3.1.4.1"], [])
         warnings = check_bond_type_mismatch(enzyme, target)
         self.assertFalse(any("BOND TYPE MISMATCH" in w for w in warnings))
