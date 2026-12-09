@@ -1,5 +1,7 @@
 """Compatibility re-export of :mod:`enzyme_core.state_store`."""
 
+import os  # noqa: F401  # re-exported for test/patch compatibility with atomic replace
+
 from enzyme_core.state_store import (  # noqa: F401
     _STORAGE_ERRNOS,
     _STORAGE_FAULT,
