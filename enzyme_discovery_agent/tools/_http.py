@@ -98,6 +98,8 @@ def _get_session() -> requests.Session:
         retry = Retry(
             total=3,
             backoff_factor=1.0,
+            backoff_max=10.0,
+            respect_retry_after_header=False,
             status_forcelist=list(_RETRYABLE_HTTP_CODES),
             allowed_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
             raise_on_status=False,
@@ -148,24 +150,50 @@ def request_with_retry(
 
     _respect_rate_limit(urllib.parse.urlparse(url).netloc)
 
-    try:
-        resp = session.request(
-            method=method,
-            url=url,
-            headers=headers,
-            data=data,
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        return resp.content
-    except requests.exceptions.HTTPError as e:
-        raise urllib.error.HTTPError(
-            _redact_secrets(url), e.response.status_code, _redact_secrets(str(e)),
-            e.response.headers, None,
-        ) from e
-    except requests.exceptions.ConnectionError as e:
-        raise urllib.error.URLError(_redact_secrets(str(e))) from e
-    except requests.exceptions.Timeout as e:
-        raise TimeoutError(_redact_secrets(str(e))) from e
-    except requests.exceptions.RequestException as e:
-        raise urllib.error.URLError(_redact_secrets(str(e))) from e
+    attempts = max(1, int(max_retries) + 1)
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = session.request(
+                method=method,
+                url=url,
+                headers=headers,
+                data=data,
+                timeout=timeout,
+            )
+            if resp.status_code in _RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                retry_after = resp.headers.get("Retry-After") if resp.headers else None
+                delay = None
+                if retry_after is not None:
+                    try:
+                        delay = min(max(float(retry_after), 0.0), 10.0)
+                    except (TypeError, ValueError):
+                        delay = None
+                if delay is None:
+                    delay = min(float(backoff_base) * (2 ** attempt), 10.0)
+                time.sleep(delay)
+                continue
+            resp.raise_for_status()
+            return resp.content
+        except requests.exceptions.HTTPError as e:
+            raise urllib.error.HTTPError(
+                _redact_secrets(url), e.response.status_code, _redact_secrets(str(e)),
+                e.response.headers, None,
+            ) from e
+        except requests.exceptions.ConnectionError as e:
+            last_exc = urllib.error.URLError(_redact_secrets(str(e)))
+            if attempt + 1 < attempts:
+                time.sleep(min(float(backoff_base) * (2 ** attempt), 10.0))
+                continue
+            raise last_exc from e
+        except requests.exceptions.Timeout as e:
+            last_exc = TimeoutError(_redact_secrets(str(e)))
+            if attempt + 1 < attempts:
+                time.sleep(min(float(backoff_base) * (2 ** attempt), 10.0))
+                continue
+            raise last_exc from e
+        except requests.exceptions.RequestException as e:
+            raise urllib.error.URLError(_redact_secrets(str(e))) from e
+    if last_exc is not None:
+        raise last_exc
+    raise urllib.error.URLError(_redact_secrets(url))

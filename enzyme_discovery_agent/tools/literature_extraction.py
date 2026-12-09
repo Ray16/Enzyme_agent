@@ -262,12 +262,13 @@ def extract_from_paper(
     )
     if response is None:
         return {}
+    from enzyme_discovery_agent.json_utils import extract_first_json_object
     content = response.choices[0].message.content or ""
-    try:
-        return json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
-    except (AttributeError, json.JSONDecodeError):
+    parsed = extract_first_json_object(content)
+    if parsed is None:
         logger.debug("literature extraction: unparseable response for %s", deposited_accession)
         return {}
+    return parsed
 
 
 _RELEVANCE_SYSTEM = (
@@ -374,8 +375,9 @@ def is_paper_relevant(title: str, abstract: str, query: str, llm_client) -> tupl
             temperature=config.LLM_TEMPERATURE,
             timeout=max(config.LLM_TIMEOUT, 120),
         )
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         content = response.choices[0].message.content or ""
-        obj = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
+        obj = extract_first_json_object(content) or {}
         return bool(obj.get("relevant", True)), str(obj.get("reason", ""))
     except Exception as exc:  # noqa: BLE001 - fail open
         logger.debug("relevance gate error (failing open): %s", exc)
@@ -483,8 +485,11 @@ def select_papers_to_read(run_dir, papers, k, llm_client, query, fallback,
             timeout=max(config.LLM_TIMEOUT, 120),
         )
         serving_model[0] = getattr(response, "_enzyme_serving_model", None) or serving_model[0]
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         content = response.choices[0].message.content or ""
-        obj = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
+        obj = extract_first_json_object(content)
+        if obj is None:
+            raise ValueError("No JSON object in selection response")
         idxs = obj.get("selected")
         if not isinstance(idxs, list):
             raise ValueError('Selection requires a list')

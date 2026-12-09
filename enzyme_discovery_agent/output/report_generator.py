@@ -345,6 +345,7 @@ def _llm_focus_rank(
                   {"role": "user", "content": user}],
         temperature=config.LLM_TEMPERATURE,
         timeout=max(config.LLM_TIMEOUT, 600),
+        usage_label="focus_rank",
     )
     if response is None:
         return None
@@ -902,6 +903,7 @@ def generate_two_pass_report(
         messages=p2_messages,
         temperature=config.LLM_TEMPERATURE,
         timeout=max(config.LLM_TIMEOUT, 900),
+        usage_label="pass2_report",
     )
 
     if p2_response is None:
@@ -1036,6 +1038,7 @@ def generate_two_pass_explorative(
         response = llm_client.call(
             messages=messages, temperature=temperature,
             timeout=max(config.LLM_TIMEOUT, 900),
+            usage_label="explorative_report",
         )
         if response is not None:
             token_usage.record("explorative_report", response)

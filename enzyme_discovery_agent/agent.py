@@ -1460,6 +1460,19 @@ class EnzymeAgent:
         self._consecutive_no_tool_turns = 0
         if self._confidence_report_text is None:
             self._confidence_report_text = text_content
+        has_evaluated = False
+        try:
+            reg = load_candidate_registry(self.run_dir).get("candidates", {})
+            has_evaluated = any(
+                discovery_status(info) == "evaluated" for info in reg.values()
+            )
+        except Exception:  # noqa: BLE001
+            has_evaluated = False
+        coverage_incomplete = bool(
+            getattr(getattr(self, "_gate_state", None), "discovery_coverage_incomplete", False)
+        )
+        if has_evaluated and not coverage_incomplete:
+            return self._finalize(messages, token_usage, text_content)
         return self._finish_budget_checkpoint(
             messages, iteration, token_usage,
             "Discovery incomplete: complementary search routes currently exhausted; "

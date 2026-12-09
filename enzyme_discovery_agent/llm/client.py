@@ -566,14 +566,21 @@ class LLMClient:
             self._daily_exhausted = {}
             self._backend_failures = {}
             self._cascade_enabled = False
-        # An oversized request cannot use Groq, but a later shorter extraction
-        # may fit. Do not demote it permanently because of one request's size.
+        # An oversized request cannot use Groq or a smaller-context Gemini model,
+        # but a later shorter call may fit. Do not demote permanently for one call's size.
         with self._backend_state_lock:
             for index, backend in enumerate(self.backends[:self._active_idx]):
                 reason = self._backend_failures.get(self._backend_label(backend), "")
-                if (backend.name == "groq" and not self._backend_exhausted(backend)
-                        and reason in {"request exceeds Groq input/output token allowance",
-                                       "Groq model requires text-only input"}):
+                if (not self._backend_exhausted(backend) and (
+                    (backend.name == "groq" and reason in {
+                        "request exceeds Groq input/output token allowance",
+                        "Groq model requires text-only input",
+                    })
+                    or (backend.name == "gemini" and reason in {
+                        "request exceeds model input context",
+                        "request exceeds model input TPM",
+                    })
+                )):
                     self._active_idx = index
                     self._model_event("llm_model_reconsider", model=self._backend_label(backend),
                                       reason="previous request-specific skip")
@@ -639,24 +646,34 @@ class LLMClient:
         if the backend is unavailable (caller then fails over)."""
         if backend.name == "claude-code":
             from enzyme_discovery_agent.llm.claude_subscription import call_claude, ClaudeTransportError, Response
-            with self._request_count_lock:
-                self.request_counts[backend.name] = self.request_counts.get(backend.name, 0) + 1
-                key = self._backend_label(backend)
-                self.model_request_counts[key] = self.model_request_counts.get(key, 0) + 1
-            try:
-                if _CONTROLLER_VALIDATES_TOOLS.get():
-                    return call_claude(messages, tools, backend.model, max(timeout, 300), max_tokens,
-                                       defer_tool_rejections=True)
-                return call_claude(messages, tools, backend.model, max(timeout, 300), max_tokens)
-            except ClaudeTransportError as exc:
-                # A request may have consumed subscription tokens even when it
-                # fails. Account any reported usage; never retry an unknown charge.
-                if exc.attempted or exc.usage is not None:
-                    self._account_response(Response([], exc.usage), backend, "claude_code_failed")
-                self.resource_stop_reason = f"Claude Code request stopped: {exc}"
-                self.budget_exhausted = True
-                logger.warning("%s", self.resource_stop_reason)
-                return None
+            max_attempts = max(1, min(int(max_retries or 1), 3))
+            for attempt_idx in range(max_attempts):
+                with self._request_count_lock:
+                    self.request_counts[backend.name] = self.request_counts.get(backend.name, 0) + 1
+                    key = self._backend_label(backend)
+                    self.model_request_counts[key] = self.model_request_counts.get(key, 0) + 1
+                try:
+                    if _CONTROLLER_VALIDATES_TOOLS.get():
+                        return call_claude(messages, tools, backend.model, max(timeout, 300), max_tokens,
+                                           defer_tool_rejections=True)
+                    return call_claude(messages, tools, backend.model, max(timeout, 300), max_tokens)
+                except ClaudeTransportError as exc:
+                    # A request may have consumed subscription tokens even when it
+                    # fails. Account any reported usage; never retry an unknown charge.
+                    if not exc.attempted and exc.usage is None and attempt_idx + 1 < max_attempts:
+                        delay = min(2.0 ** attempt_idx, 5.0)
+                        logger.warning(
+                            "Claude Code pre-dispatch transport error (attempt %d/%d): %s; retrying in %.1fs",
+                            attempt_idx + 1, max_attempts, exc, delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    if exc.attempted or exc.usage is not None:
+                        self._account_response(Response([], exc.usage), backend, "claude_code_failed")
+                    self.resource_stop_reason = f"Claude Code request stopped: {exc}"
+                    self.budget_exhausted = True
+                    logger.warning("%s", self.resource_stop_reason)
+                    return None
         attempt = 0
         while attempt < max_retries:
             try:

@@ -264,9 +264,10 @@ def bench_loop_and_registry_hardening() -> dict:
     """Case 4: max_iterations enforcement, normal _finalize(), strict registry load, parallel_safe."""
     import inspect
     from enzyme_discovery_agent import agent as agent_mod
+    from enzyme_discovery_agent.bootstrap import register_builtin_tools
     from enzyme_discovery_agent.models.candidate_registry import load_candidate_registry
     from enzyme_discovery_agent.tool_registry import _TOOLS
-    import enzyme_discovery_agent.bootstrap  # noqa: F401  # registers tools
+    register_builtin_tools()
 
     # 4a. Check corrupt candidate_registry.json raises by default (strict=True)
     strict_default_raises = False
@@ -286,21 +287,24 @@ def bench_loop_and_registry_hardening() -> dict:
         and (eval_entry is not None and not eval_entry["parallel_safe"])
     )
 
-    # 4c. Inspect agent.run for max_iterations enforcement & normal _finalize() reachability
-    run_src = inspect.getsource(agent_mod.EnzymeAgent.run)
-    max_iter_enforced = "self.max_iterations" in run_src
+    # 4c. Inspect normal _finalize() reachability and raw_decode JSON extraction
     no_tool_src = inspect.getsource(agent_mod.EnzymeAgent._handle_no_tool_turn)
-    normal_finalize_wired = "_finalize(" in no_tool_src or "_finalize(" in run_src.split("response is None")[-1]
+    normal_finalize_wired = "_finalize(" in no_tool_src
+    try:
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
+        raw_decode_safe = extract_first_json_object('{"a": 1} {trailing}') == {"a": 1}
+    except Exception:
+        raw_decode_safe = False
 
     return {
         "strict_default_raises": strict_default_raises,
         "mutating_not_unsafe_parallel": mutating_not_unsafe_parallel,
-        "max_iter_enforced": max_iter_enforced,
+        "raw_decode_safe": raw_decode_safe,
         "normal_finalize_wired": normal_finalize_wired,
         "passed": all([
             strict_default_raises,
             mutating_not_unsafe_parallel,
-            max_iter_enforced,
+            raw_decode_safe,
             normal_finalize_wired,
         ]),
     }

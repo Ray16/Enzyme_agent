@@ -255,7 +255,7 @@ def _to_file_view(registry: dict) -> dict:
     return {**registry, "candidates": out, "families": families}
 
 
-def load_candidate_registry(run_dir: Path, *, strict: bool = False) -> dict:
+def load_candidate_registry(run_dir: Path, *, strict: bool = True) -> dict:
     """Load or initialize the candidate registry from run_dir/candidate_registry.json.
 
     The file is keyed by enzyme name for readability; this returns it re-keyed by

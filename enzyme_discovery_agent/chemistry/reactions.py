@@ -192,8 +192,11 @@ def reason_target_substrate_smiles(query: str, llm_client, on_validation=None) -
             timeout=max(config.LLM_TIMEOUT, 60),
             max_tokens=2048,
         )
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         content = response.choices[0].message.content or ""
-        obj = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
+        obj = extract_first_json_object(content)
+        if obj is None:
+            raise ValueError("No JSON object in substrate reasoning response")
     except Exception as exc:  # noqa: BLE001 - degrade to the raw-text path
         logger.debug("substrate reasoning failed: %s", exc)
         return None

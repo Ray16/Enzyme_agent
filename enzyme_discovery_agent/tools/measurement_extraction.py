@@ -397,14 +397,10 @@ def _llm_json(llm_client, system: str, user_parts: list, max_tokens: int = _EXTR
         parts = [{"type": "text", "text": system}] + parts
     resp = llm_client.call([{"role": "user", "content": parts}],
                            temperature=None, max_tokens=max_tokens)
+    from enzyme_discovery_agent.json_utils import extract_first_json_object
     txt = (resp.choices[0].message.content if resp else "") or ""
-    m = re.search(r"\{.*\}", txt, re.S)  # tolerant of ```json fences around the object
-    if not m:
-        return {"measurements": []}
-    try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return {"measurements": []}
+    parsed = extract_first_json_object(txt)
+    return parsed if parsed is not None else {"measurements": []}
 
 
 def extract_measurements_from_tables(tables: list[Table], context: str,

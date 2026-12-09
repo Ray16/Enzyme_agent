@@ -357,8 +357,11 @@ def _llm_layer(query: str, substrate_smiles: str | None, fields: dict,
                 on_response(response)
             except Exception:  # noqa: BLE001 - accounting must never break derivation
                 pass
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         content = (response.choices[0].message.content or "") if response else ""
-        obj = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
+        obj = extract_first_json_object(content)
+        if obj is None:
+            raise ValueError("No JSON object in target-reasoning response")
     except Exception as exc:  # noqa: BLE001 - degrade to deterministic-only
         logger.debug("target-reasoning inference failed: %s", exc)
         return empty

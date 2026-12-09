@@ -490,7 +490,9 @@ class RunFinalizer:
         # total tokens, and an early snapshot disagrees with the ``run_complete``
         # event and ``manifest.json`` (both taken after finalize returns).
         atomic_write_json(run_file(self.run_dir, 'token_usage.json'), {
-            **token_usage.to_dict(), "request_counts": getattr(self.llm, "request_counts", {}),
+            **token_usage.to_dict(),
+            "request_counts": getattr(self.llm, "request_counts", {}),
+            "model_request_counts": getattr(self.llm, "model_request_counts", {}),
         })
 
         # A run that evaluated nothing produced no deliverable, whatever the

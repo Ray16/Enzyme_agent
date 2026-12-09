@@ -453,7 +453,7 @@ def _count_pubmed_characterization(
         "Accepts a list of up to 10 accessions for batch screening."
     ),
     category="reasoning",
-    parallel_safe=True,
+    parallel_safe=False,
     injected_params=["run_dir"],
     params={
         "run_dir": {"type": "string", "description": "Agent run directory (injected)."},
@@ -749,7 +749,7 @@ def _catalytic_family(domain_architecture, ec_numbers, catalytic_activities):
         "data and decides the ranking — no composite score is computed."
     ),
     category="reasoning",
-    parallel_safe=True,
+    parallel_safe=False,
     injected_params=["run_dir", "llm_client"],
     params={
         "run_dir": {"type": "string", "description": "Agent run directory (injected)."},

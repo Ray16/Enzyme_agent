@@ -305,8 +305,11 @@ def _derive_once(query: str, substrate_smiles: str, llm_client, max_families: in
 
     raw = []
     try:
-        raw = (json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
-               .get("families") or [])
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
+        parsed = extract_first_json_object(content)
+        if parsed is None:
+            raise ValueError("No JSON object")
+        raw = parsed.get("families") or []
     except Exception:  # noqa: BLE001
         # A long response can truncate mid-list and break whole-blob parsing.
         # Family objects contain no nested braces, so salvage each complete one
@@ -575,9 +578,10 @@ def rank_families_by_substrate_resemblance(
             temperature=config.LLM_TEMPERATURE,
             timeout=max(config.LLM_TIMEOUT, 120),
         )
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         content = response.choices[0].message.content or ""
-        ranking = (json.loads(re.search(r"\{.*\}", content, re.DOTALL).group())
-                   .get("ranking") or [])
+        parsed = extract_first_json_object(content) or {}
+        ranking = parsed.get("ranking") or []
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         logger.warning("mechanism-family ranking failed: %s", exc)
         return families

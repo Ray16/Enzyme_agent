@@ -112,10 +112,11 @@ def _verify_one(pmid: str, abstract: str, claim_context: str, llm: LLMClient) ->
         )
         if response is None:
             return {"supported": "unknown", "confidence": "low", "explanation": "LLM returned None"}
+        from enzyme_discovery_agent.json_utils import extract_first_json_object
         text = response.choices[0].message.content or ""
-        json_match = re.search(r'\{.*\}', text, re.DOTALL)
-        if json_match:
-            return json.loads(json_match.group())
+        parsed = extract_first_json_object(text)
+        if parsed is not None:
+            return parsed
     except Exception as e:
         logger.debug("Verification LLM call failed for PMID %s: %s", pmid, e)
     return {"supported": "unknown", "confidence": "low", "explanation": "verification failed"}
