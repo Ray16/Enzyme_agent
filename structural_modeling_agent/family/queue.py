@@ -78,17 +78,44 @@ def prioritize_modeling_jobs(jobs):
     return ordered
 
 
-def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, seed=None, profile=None):
-    """Only sequence/identity/MSA expansion is per member; no scientific replanning."""
+DEFAULT_TRIAGE_SAMPLES = 15
+DEFAULT_EXPANSION_SEED_OFFSET = 1000
+
+
+def render_jobs(
+    run_dir,
+    handoff,
+    directory,
+    candidates=None,
+    *,
+    samples=None,
+    seed=None,
+    profile=None,
+    triage_samples=None,
+    full_samples_mode: bool = False,
+):
+    """Only sequence/identity/MSA expansion is per member; no scientific replanning.
+
+    When `triage_samples` (e.g. 15) is supplied and `full_samples_mode` is False,
+    Step-1 jobs are rendered at `triage_samples` with `stage="triage"` and
+    `target_predictions=50` so passing candidates can be expanded incrementally
+    (+35 disjoint-seed poses) via `build_expansion_job`. Set `full_samples_mode=True`
+    (or `triage_samples=None`) to run full 50-pose mode directly.
+    """
     root = Path(run_dir)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     candidates = candidates if candidates is not None else _prepared_candidates(root)
     jobs = []
     pending = []
-    n_samples = int(samples if samples is not None else handoff.get("expected_predictions", DEFAULT_SAMPLES))
+    target_samples = int(samples if samples is not None else handoff.get("expected_predictions", DEFAULT_SAMPLES))
     run_seed = int(seed if seed is not None else handoff.get("seed", DEFAULT_SEED))
     run_profile = str(profile if profile is not None else handoff.get("numerical_profile", "exact"))
+    use_triage = (
+        not full_samples_mode
+        and triage_samples is not None
+        and 0 < int(triage_samples) < target_samples
+    )
     for family in handoff["families"]:
         protocol = handoff["protocols"][family["protocol_id"]]
         for member in family["members"]:
@@ -109,6 +136,9 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
                 if not valid_csv(msa, sequence):
                     raise ValueError("A validated exact-sequence MSA is required")
                 for step, model in protocol["steps"].items():
+                    step_int = int(step)
+                    n_samples = int(triage_samples) if (use_triage and step_int == 1) else target_samples
+                    stage = "triage" if (use_triage and step_int == 1) else "full"
                     chains = enzyme_chains(sequence, str(msa), model["enzyme_state"]["chains"])
                     text = yaml_for(chains, model["cofactors"], modeled_substrates(model))
                     job_id = digest({"yaml": text, "msa_sha256": file_hash(msa), "samples": n_samples, "profile": run_profile, "seed": run_seed})
@@ -141,13 +171,15 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
                         "protocol_id": family["protocol_id"],
                         "discovery_run_id": root.name,
                         "discovery_run_dir": str(root.resolve()),
-                        "step": int(step),
+                        "step": step_int,
+                        "stage": stage,
                         "input_yaml": str(path.resolve()),
                         "input_sha256": file_hash(path),
                         "msa_path": str(msa),
                         "msa_sha256": file_hash(msa),
                         "sequence_sha256": hashlib.sha256(sequence.encode()).hexdigest(),
                         "expected_predictions": n_samples,
+                        "target_predictions": target_samples,
                         "seed": run_seed,
                         "numerical_profile": run_profile,
                         "entities": entities,
@@ -156,6 +188,103 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
             except (KeyError, ValueError, OSError) as exc:
                 pending.append({**member, "reason": str(exc)})
     return jobs, pending
+
+
+def build_expansion_job(
+    triage_job: dict,
+    triage_analysis: dict,
+    *,
+    target_samples: int | None = None,
+    seed_offset: int = DEFAULT_EXPANSION_SEED_OFFSET,
+    triage_gate_fn=None,
+) -> dict | None:
+    """Create an incremental (+35) disjoint-seed expansion job when a triage job passes.
+
+    Returns None if the candidate fails the relaxed triage gate or already has
+    >= target_samples predictions.
+    """
+    if triage_gate_fn is None:
+        from .cofold import triage_passed as triage_gate_fn
+    if not triage_gate_fn(triage_analysis):
+        return None
+    target = int(target_samples if target_samples is not None else triage_job.get("target_predictions", DEFAULT_SAMPLES))
+    done_samples = int(triage_job.get("expected_predictions", DEFAULT_TRIAGE_SAMPLES))
+    remaining = target - done_samples
+    if remaining <= 0:
+        return None
+    triage_seed = int(triage_job.get("seed", DEFAULT_SEED))
+    expansion_seed = triage_seed + int(seed_offset)
+    if expansion_seed == triage_seed:
+        expansion_seed = triage_seed + 1
+    yaml_text = Path(triage_job["input_yaml"]).read_text()
+    expansion_id = digest({
+        "yaml": yaml_text,
+        "msa_sha256": triage_job.get("msa_sha256", ""),
+        "samples": remaining,
+        "profile": triage_job.get("numerical_profile", "exact"),
+        "seed": expansion_seed,
+        "parent_triage_job_id": triage_job["id"],
+    })
+    return {
+        **triage_job,
+        "id": expansion_id,
+        "stage": "expansion",
+        "parent_triage_job_id": triage_job["id"],
+        "expected_predictions": remaining,
+        "target_predictions": target,
+        "seed": expansion_seed,
+    }
+
+
+def merge_pose_ensembles(triage_manifest_path, expansion_manifest_path, merged_dir) -> dict:
+    """Merge a 15-pose triage ensemble and a +35 disjoint-seed expansion ensemble into 50 poses."""
+    m1_path = Path(triage_manifest_path)
+    m2_path = Path(expansion_manifest_path)
+    m1 = json.loads(m1_path.read_text())
+    m2 = json.loads(m2_path.read_text())
+    if m1.get("input_sha256") != m2.get("input_sha256"):
+        raise ValueError("Cannot merge ensembles with different input_sha256")
+    seed1, seed2 = int(m1["seed"]), int(m2["seed"])
+    if seed1 == seed2:
+        raise ValueError("Cannot merge triage and expansion ensembles with identical seeds")
+
+    out_root = Path(merged_dir)
+    ens_dir = out_root / "ensemble"
+    ens_dir.mkdir(parents=True, exist_ok=True)
+
+    merged_predictions = []
+    idx = 0
+    for manifest in (m1, m2):
+        for entry in manifest.get("predictions") or []:
+            src_pdb = Path(entry["path"])
+            if not src_pdb.is_file() or file_hash(src_pdb) != entry["sha256"]:
+                raise ValueError(f"Source PDB missing or SHA-256 mismatch: {src_pdb}")
+            dst_pdb = ens_dir / f"merged_model_{idx:02d}.pdb"
+            if not dst_pdb.exists() and not dst_pdb.is_symlink():
+                dst_pdb.symlink_to(src_pdb.resolve())
+            src_conf = src_pdb.with_name(f"confidence_{src_pdb.stem}.json")
+            if src_conf.is_file():
+                dst_conf = ens_dir / f"confidence_merged_model_{idx:02d}.json"
+                if not dst_conf.exists() and not dst_conf.is_symlink():
+                    dst_conf.symlink_to(src_conf.resolve())
+            merged_predictions.append({
+                "path": str(dst_pdb),
+                "sha256": entry["sha256"],
+                "source_path": str(src_pdb),
+                "source_seed": int(manifest["seed"]),
+            })
+            idx += 1
+
+    merged_manifest = {
+        "input_sha256": m1["input_sha256"],
+        "mode": m1.get("mode", "exact"),
+        "seeds": [seed1, seed2],
+        "total_predictions": len(merged_predictions),
+        "sources": [str(m1_path.resolve()), str(m2_path.resolve())],
+        "predictions": merged_predictions,
+    }
+    atomic_write_json(out_root / "prediction_manifest.json", merged_manifest)
+    return merged_manifest
 
 
 def write_input_index(jobs, directory):

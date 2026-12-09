@@ -75,12 +75,26 @@ def execute_job(job, backend, directory, resource_attempt=0):
     return _execute_job(job, backend, directory, resource_attempt=resource_attempt, owner_live_fn=provider_owner_live)
 
 
-DEFAULT_COARSE_TRIAGE_SAMPLES = max(1, int(os.environ.get("ENZYME_AGENT_COARSE_TRIAGE_SAMPLES", "12")))
+DEFAULT_COARSE_TRIAGE_SAMPLES = max(1, int(os.environ.get("ENZYME_AGENT_COARSE_TRIAGE_SAMPLES", "15")))
 ENABLE_COARSE_TRIAGE = os.environ.get("ENZYME_AGENT_FULL_FIDELITY", "0").strip().lower() not in {"1", "true", "yes"}
 
 
-def triage_passed(analysis, *, min_near_attack_fraction=0.05, min_iptm=0.5, min_plddt=0.5):
-    """Return True when a coarse-triage (e.g., 10-15 pose) Step-1 ensemble justifies full 50-pose expansion."""
+def triage_passed(
+    analysis,
+    *,
+    min_near_attack_fraction=None,
+    max_pocket_distance_A: float = 8.0,
+    max_harmonic_distance_A: float = 10.0,
+    min_iptm: float = 0.45,
+    min_plddt: float = 0.50,
+):
+    """Return True when a coarse-triage (15-pose) Step-1 ensemble justifies +35 expansion to 50 poses.
+
+    Uses a relaxed pocket/cofactor/geometry gate instead of a strict NAC > 0 cutoff so
+    low-NAC active enzymes (which have 20-60% false-negative probability at 10-15 poses)
+    are not prematurely dropped when their cofactor is seated, confidence is sound, and
+    the substrate is positioned within the active-site pocket window.
+    """
     geom = (analysis or {}).get("geometry") or {}
     holo = (analysis or {}).get("holo_seating") or {}
     if (analysis or {}).get("identity_pass_poses") == 0:
@@ -90,14 +104,26 @@ def triage_passed(analysis, *, min_near_attack_fraction=0.05, min_iptm=0.5, min_
         return False
     if holo.get("status") == "warning_seating_artifact":
         return False
-    naf = geom.get("near_attack_fraction")
-    if naf is not None and float(naf) < float(min_near_attack_fraction):
-        return False
     iptm = geom.get("mean_iptm")
     if iptm is not None and float(iptm) < float(min_iptm):
         return False
     plddt = geom.get("mean_plddt")
     if plddt is not None and float(plddt) < float(min_plddt):
+        return False
+    naf = geom.get("near_attack_fraction")
+    if min_near_attack_fraction is not None:
+        if naf is not None and float(naf) < float(min_near_attack_fraction):
+            return False
+        return True
+    min_dist = geom.get("min_distance_A")
+    harm_dist = geom.get("harmonic_distance_A")
+    if min_dist is not None or harm_dist is not None:
+        in_pocket = (
+            (min_dist is not None and float(min_dist) <= float(max_pocket_distance_A))
+            or (harm_dist is not None and float(harm_dist) <= float(max_harmonic_distance_A))
+        )
+        return bool(in_pocket)
+    if naf is not None and float(naf) <= 0.0:
         return False
     return True
 
@@ -148,6 +174,8 @@ def main(argv=None):
     parser.add_argument("--no-llm-resolver", action="store_true", help="Disable automatic once-per-family LLM protocol resolution")
     parser.add_argument("--memory-retries-only", action="store_true", help="Recover only saved GPU-memory failures; reuse the existing prepared queue")
     parser.add_argument("--pocket-guided-from", type=Path, help="Prepare a separate broad-pocket arm from this saved unrestrained family queue")
+    parser.add_argument("--full-samples", action="store_true", help="Run full 50-pose mode directly instead of coarse-to-fine 15->50 triage")
+    parser.add_argument("--triage-samples", type=int, default=None, help="Optional Step-1 coarse triage pose count (e.g. 15) before incremental +35 expansion")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     if not re.fullmatch("[A-Za-z0-9_.-]+", args.worker_id):
@@ -226,7 +254,24 @@ def main(argv=None):
                 )
                 atomic_write_json(args.out / "family_handoff.json", handoff)
                 write_family_handoff_markdown(handoff, args.out / "family_handoff.md")
-                jobs, pending = render_jobs(args.run, handoff, args.out / "inputs", candidates)
+                full_samples_mode = bool(
+                    args.full_samples
+                    or specification.get("full_samples_mode", False)
+                    or not ENABLE_COARSE_TRIAGE
+                )
+                triage_samples = (
+                    args.triage_samples
+                    if args.triage_samples is not None
+                    else specification.get("triage_samples")
+                )
+                jobs, pending = render_jobs(
+                    args.run,
+                    handoff,
+                    args.out / "inputs",
+                    candidates,
+                    triage_samples=triage_samples,
+                    full_samples_mode=full_samples_mode,
+                )
                 atomic_write_json(args.out / "queue.json", {"items": jobs, "pending": pending, "setup_llm_calls": setup_llm_calls})
                 write_input_index(jobs, args.out)
 
