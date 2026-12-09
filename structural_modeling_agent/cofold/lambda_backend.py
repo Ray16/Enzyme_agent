@@ -446,6 +446,270 @@ def adapter():
             receipt={**receipt,'reconcile_note':'Durable worker receipt; status calls never allocate compute.'}
     print(json.dumps(receipt))
 
+def _clear_cuda_cache() -> None:
+    """Release cached GPU memory and Python garbage between Boltz-2 jobs."""
+    import gc
+    gc.collect()
+    try:
+        import torch as _torch
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+            if hasattr(_torch.cuda, 'ipc_collect'):
+                _torch.cuda.ipc_collect()
+    except Exception:
+        pass
+
+
+def _collect_provenance(recycling_steps=None, sampling_steps=None) -> dict:
+    provenance = {
+        'python_version': sys.version.split()[0],
+        'host': socket.gethostname(),
+        'recycling_steps': int(recycling_steps) if recycling_steps is not None else None,
+        'sampling_steps': int(sampling_steps) if sampling_steps is not None else None,
+    }
+    try:
+        import importlib.metadata as _ilm
+        provenance['boltz_version'] = _ilm.version('boltz')
+    except Exception:
+        pass
+    try:
+        import torch as _torch
+        provenance['torch_version'] = getattr(_torch, '__version__', None)
+        provenance['cuda_version'] = getattr(getattr(_torch, 'version', None), 'cuda', None)
+        if _torch.cuda.is_available():
+            provenance['gpu_name'] = _torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    return provenance
+
+
+def build_boltz2_fast_command(
+    input_path,
+    out_dir,
+    *,
+    expected_predictions: int,
+    seed: int = 42,
+    recycling_steps=None,
+    sampling_steps=None,
+    keep_on_gpu: bool = True,
+    config: str = 'h100',
+    mode: str = 'exact',
+    kit_root: Path | None = None,
+) -> list[str]:
+    """Build a boltz2-fast (_kit_run.sh pred) command in exact mode with optional --keep_on_gpu 1."""
+    kit = Path(kit_root) if kit_root is not None else KIT
+    cmd = [
+        'bash', str(kit / '_kit_run.sh'), 'pred',
+        '--config', str(config),
+        '--mode', str(mode),
+        '--input', str(input_path),
+        '--out_dir', str(out_dir),
+        '--diffusion_samples', str(int(expected_predictions)),
+        '--seed', str(int(seed)),
+        '--num_workers', '0',
+        '--preprocessing-threads', '1',
+        '--output_format', 'pdb',
+    ]
+    if keep_on_gpu:
+        cmd += ['--keep_on_gpu', '1']
+    if recycling_steps is not None:
+        cmd += ['--recycling_steps', str(int(recycling_steps))]
+    if sampling_steps is not None:
+        cmd += ['--sampling_steps', str(int(sampling_steps))]
+    return cmd
+
+
+def _finalize_isolated_item(
+    req: dict,
+    out_dir: Path,
+    stem: str,
+    *,
+    batch_mode: str,
+    fallback_from_batch_oom: bool = False,
+) -> dict | None:
+    """Inspect out_dir for one YAML's predictions and write isolated provenance/receipt if complete."""
+    job_dir = Path(req['job_dir'])
+    job_dir.mkdir(parents=True, exist_ok=True)
+    expected = int(req['expected_predictions'])
+    pdbs = sorted(out_dir.rglob(f'{stem}_model_*.pdb'))
+    confs = sorted(out_dir.rglob(f'confidence_{stem}_model_*.json'))
+    if len(pdbs) != expected or len(confs) != expected:
+        return None
+    destination = job_dir / 'ensemble'
+    destination.mkdir(exist_ok=True)
+    for src in pdbs + confs:
+        target = destination / src.name
+        if not target.exists() and not target.is_symlink():
+            target.symlink_to(src.resolve())
+    seed = int(req.get('seed', 42))
+    recycling_steps = req.get('recycling_steps')
+    sampling_steps = req.get('sampling_steps')
+    receipt = {
+        'idempotency_key': req['idempotency_key'],
+        'status': 'complete',
+        'prediction_dir': str(destination),
+        'prediction_manifest': str(job_dir / 'prediction_manifest.json'),
+        'completed_samples': len(pdbs),
+        'numerical_profile': 'exact',
+        'batch_mode': batch_mode,
+        'fallback_from_batch_oom': bool(fallback_from_batch_oom),
+        'finished_at': time.time(),
+    }
+    manifest = {
+        'input_sha256': req['input_sha256'],
+        'execution_sha256': req['execution_sha256'],
+        'predictions': [{'path': str(p), 'sha256': sha(p)} for p in sorted(destination.glob('*.pdb'))],
+        'producer': receipt,
+        'mode': 'exact',
+        'batch_mode': batch_mode,
+        'seed': seed,
+        'provenance': _collect_provenance(recycling_steps=recycling_steps, sampling_steps=sampling_steps),
+        'format_policy': {'generic_ligand_residue_names': ['LIG']},
+    }
+    write(job_dir / 'prediction_manifest.json', manifest)
+    write(job_dir / 'receipt.json', receipt)
+    return receipt
+
+
+def run_boltz_batch(
+    requests: list[dict],
+    batch_dir,
+    *,
+    runner=None,
+    single_runner=None,
+    keep_on_gpu: bool = True,
+    clear_cache_fn=None,
+    config: str = 'h100',
+    mode: str = 'exact',
+) -> list[dict]:
+    """Run multiple Boltz-2 YAMLs via directory-batched boltz2-fast (--keep_on_gpu 1).
+
+    Isolates per-YAML provenance manifests and errors, cleans CUDA cache between
+    runs, and automatically falls back to single-YAML execution for incomplete
+    items if the batch fails with GPU/host OOM.
+    """
+    if not requests:
+        return []
+    batch_root = Path(batch_dir)
+    batch_input_dir = batch_root / 'batch_inputs'
+    batch_out_dir = batch_root / 'batch_outputs'
+    batch_input_dir.mkdir(parents=True, exist_ok=True)
+    batch_out_dir.mkdir(parents=True, exist_ok=True)
+    cleanup = clear_cache_fn or _clear_cuda_cache
+
+    staged_stems: dict[str, str] = {}
+    for req in requests:
+        key = req['idempotency_key']
+        src_yaml = Path(req['input_yaml']).resolve()
+        staged_yaml = batch_input_dir / f'{key}.yaml'
+        if not staged_yaml.exists() and not staged_yaml.is_symlink():
+            staged_yaml.symlink_to(src_yaml)
+        staged_stems[key] = key
+
+    first = requests[0]
+    batch_cmd = build_boltz2_fast_command(
+        batch_input_dir,
+        batch_out_dir,
+        expected_predictions=int(first['expected_predictions']),
+        seed=int(first.get('seed', 42)),
+        recycling_steps=first.get('recycling_steps'),
+        sampling_steps=first.get('sampling_steps'),
+        keep_on_gpu=keep_on_gpu,
+        config=config,
+        mode=mode,
+    )
+
+    def _default_subprocess_runner(in_path: Path, out_path: Path, cmd: list[str]) -> tuple[int, str]:
+        env = os.environ.copy()
+        env.update({name: '1' for name in THREADS})
+        env.pop('PYTHONPATH', None)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        return proc.returncode, (proc.stdout or '') + '\n' + (proc.stderr or '')
+
+    exec_batch = runner or _default_subprocess_runner
+    rc, log_text = exec_batch(batch_input_dir, batch_out_dir, batch_cmd)
+    cleanup()
+
+    results_by_key: dict[str, dict] = {}
+    incomplete: list[dict] = []
+    batch_mode = 'directory_keep_on_gpu' if keep_on_gpu else 'directory'
+    for req in requests:
+        key = req['idempotency_key']
+        done = _finalize_isolated_item(
+            req,
+            batch_out_dir,
+            staged_stems[key],
+            batch_mode=batch_mode,
+            fallback_from_batch_oom=False,
+        )
+        if done is not None:
+            results_by_key[key] = done
+        else:
+            incomplete.append(req)
+
+    is_oom = (rc != 0 or bool(incomplete)) and memory_failure(log_text, '')
+    if incomplete and is_oom:
+        exec_single = single_runner or (
+            lambda req, out_dir, cmd: _default_subprocess_runner(Path(req['input_yaml']), out_dir, cmd)
+        )
+        for req in incomplete:
+            key = req['idempotency_key']
+            job_dir = Path(req['job_dir'])
+            single_out = job_dir / 'single_fallback_outputs'
+            single_out.mkdir(parents=True, exist_ok=True)
+            single_cmd = build_boltz2_fast_command(
+                req['input_yaml'],
+                single_out,
+                expected_predictions=int(req['expected_predictions']),
+                seed=int(req.get('seed', 42)),
+                recycling_steps=req.get('recycling_steps'),
+                sampling_steps=req.get('sampling_steps'),
+                keep_on_gpu=False,
+                config=config,
+                mode=mode,
+            )
+            s_rc, s_log = exec_single(req, single_out, single_cmd)
+            cleanup()
+            stem = Path(req['input_yaml']).stem
+            done = _finalize_isolated_item(
+                req,
+                single_out,
+                stem,
+                batch_mode='single_fallback',
+                fallback_from_batch_oom=True,
+            )
+            if done is not None:
+                results_by_key[key] = done
+            else:
+                fail_receipt = {
+                    'idempotency_key': key,
+                    'status': 'failed',
+                    'error': f'Single-YAML fallback after batch OOM failed (rc={s_rc})',
+                    'failure_kind': 'gpu_out_of_memory' if memory_failure(s_log, '') else 'incomplete_prediction',
+                    'fallback_from_batch_oom': True,
+                    'finished_at': time.time(),
+                }
+                write(job_dir / 'receipt.json', fail_receipt)
+                results_by_key[key] = fail_receipt
+    else:
+        for req in incomplete:
+            key = req['idempotency_key']
+            job_dir = Path(req['job_dir'])
+            job_dir.mkdir(parents=True, exist_ok=True)
+            fail_receipt = {
+                'idempotency_key': key,
+                'status': 'failed',
+                'error': f'Batch prediction incomplete for {key} (batch_rc={rc})',
+                'failure_kind': 'incomplete_prediction',
+                'batch_mode': batch_mode,
+                'finished_at': time.time(),
+            }
+            write(job_dir / 'receipt.json', fail_receipt)
+            results_by_key[key] = fail_receipt
+
+    return [results_by_key[req['idempotency_key']] for req in requests]
+
+
 if __name__=='__main__':
     cap_native_threads()
     import argparse
