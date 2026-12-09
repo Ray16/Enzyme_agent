@@ -63,7 +63,7 @@ def run_propka(pdb: Path, workdir: Path) -> Path:
 
 
 def parse_pka(pka: Path):
-    """Parse the SUMMARY block -> [(resname, resid, pKa)]."""
+    """Parse the SUMMARY block -> [(resname, resid, chain, pKa)]."""
     rows, inside = [], False
     for line in pka.read_text().splitlines():
         if "SUMMARY OF THIS PREDICTION" in line:
@@ -75,7 +75,7 @@ def parse_pka(pka: Path):
             p = line.split()
             if len(p) >= 4:
                 try:
-                    rows.append((p[0], int(p[1]), float(p[3])))
+                    rows.append((p[0], int(p[1]), str(p[2]), float(p[3])))
                 except ValueError:
                     continue
     return rows
@@ -117,13 +117,16 @@ TITRATABLE_ATOMS = {
 }
 
 
-def classify(resname, resid, universe, cofactor_resn, substrate_resn, metal_resn):
+def classify(resname, resid, universe, cofactor_resn, substrate_resn, metal_resn, *, chain=None):
     """Environment-based classification; returns (kind, detail dict)."""
     import numpy as np
+    chain_sel = f"segid {chain} and " if chain and len(universe.select_atoms(f"segid {chain}")) else ""
     names = TITRATABLE_ATOMS.get(resname)
-    sel = universe.select_atoms(f"resid {resid} and name {names}") if names else universe.atoms[[]]
+    sel = universe.select_atoms(f"{chain_sel}resid {resid} and name {names}") if names else universe.atoms[[]]
     if not len(sel):
-        sel = universe.select_atoms(f"resid {resid}")
+        sel = universe.select_atoms(f"{chain_sel}resid {resid}")
+    if not len(sel) and chain_sel:
+        sel = universe.select_atoms(f"resid {resid} and name {names}") if names else universe.select_atoms(f"resid {resid}")
     if not len(sel):
         return "uncertain", {"note": "residue absent from topology"}
     def mind(selstr):
@@ -134,8 +137,9 @@ def classify(resname, resid, universe, cofactor_resn, substrate_resn, metal_resn
     d_metal = mind(f"resname {metal_resn}")
     d_cof = mind(f"resname {cofactor_resn}")
     d_sub = mind(f"resname {substrate_resn}")
-    waters = len(universe.select_atoms(f"resname WAT and name O and around 4 resid {resid}"))
-    burial = len(universe.select_atoms(f"(protein and not name H*) and around 6 resid {resid}"))
+    res_sel = f"({chain_sel}resid {resid})" if chain_sel else f"resid {resid}"
+    waters = len(universe.select_atoms(f"resname WAT and name O and around 4 {res_sel}"))
+    burial = len(universe.select_atoms(f"(protein and not name H*) and around 6 {res_sel}"))
     detail = {"min_dist_metal_A": d_metal, "min_dist_cofactor_A": d_cof,
               "min_dist_substrate_A": d_sub, "waters_4A": waters, "burial_6A": burial}
 
@@ -166,21 +170,26 @@ def audit(prep_dir, ph=8.0, protein_pdb=None, cofactor_resn="ATP",
     if not crd.is_file():
         raise FileNotFoundError(f"need coordinates for geometric classification: {crd}")
     u = mda.Universe(str(prmtop), str(crd))
-    built = {r.resid: r.resname for r in u.residues}
+    built_by_chain = {(str(getattr(r, "segid", "") or "").strip(), r.resid): r.resname for r in u.residues}
+    built_by_resid = {}
+    for r in u.residues:
+        built_by_resid.setdefault(r.resid, r.resname)
 
     with tempfile.TemporaryDirectory() as td:
         rows = parse_pka(run_propka(protein_pdb, Path(td)))
 
     findings = []
-    for resname, resid, pka in rows:
-        b = built.get(resid)
+    for resname, resid, chain, pka in rows:
+        b = built_by_chain.get((chain, resid))
+        if b is None:
+            b = built_by_resid.get(resid)
         if b is None:
             continue
         exp, got = expected_state(resname, pka, ph), built_state(b)
         if exp == "unknown" or got == "unknown" or exp == got or got == "disulfide":
             continue
-        kind, detail = classify(b, resid, u, cofactor_resn, substrate_resn, metal_resn)
-        findings.append({"resid": resid, "resname_propka": resname, "resname_built": b,
+        kind, detail = classify(b, resid, u, cofactor_resn, substrate_resn, metal_resn, chain=chain)
+        findings.append({"chain": chain, "resid": resid, "resname_propka": resname, "resname_built": b,
                          "pKa": pka, "ph": ph, "built_state": got, "propka_state": exp,
                          "classification": kind, **detail})
 

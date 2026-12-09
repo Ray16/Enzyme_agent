@@ -60,7 +60,7 @@ def full_system_barrier(path_dir, out, *, model="uma-s-1p2", inference_settings=
     energy-gap sensitivity checks. Returns the result dict (also written to `out`).
     """
     from ase import Atoms
-    from .jobs import consistent_path_positions, validate_geometry
+    from .jobs import atomic_json, consistent_path_positions, validate_geometry
     uma = _uma()
     EV2KCAL = uma.KCAL_MOL_PER_EV
 
@@ -94,8 +94,11 @@ def full_system_barrier(path_dir, out, *, model="uma-s-1p2", inference_settings=
     if water_radius:
         print(f"water-shell trim: {N} -> {len(keep)} atoms (radius {water_radius} A), "
               f"net charge {qtot}", flush=True)
+    multiplicity = int(region.get("multiplicity", 1))
+    if multiplicity < 1:
+        raise ValueError(f"Invalid electronic multiplicity: {multiplicity}")
     frames = {nm: x[keep] for nm, x in frames.items()}
-    print(f"full system: N={N} total_charge={qtot} spin=1 model={model} ({inference_settings})",
+    print(f"full system: N={N} total_charge={qtot} multiplicity={multiplicity} model={model} ({inference_settings})",
           flush=True)
     calc = uma.get_calculator("omol", model, inference_settings=inference_settings)
 
@@ -106,7 +109,7 @@ def full_system_barrier(path_dir, out, *, model="uma-s-1p2", inference_settings=
     E = {}
     for nm in dict.fromkeys([ref,*present]):
         a = Atoms(numbers=numbers, positions=frames[nm])
-        a.info.update(charge=qtot, spin=1)
+        a.info.update(charge=qtot, spin=multiplicity)
         a.calc = calc
         t = time.monotonic()
         E[nm] = float(a.get_potential_energy())
@@ -121,7 +124,7 @@ def full_system_barrier(path_dir, out, *, model="uma-s-1p2", inference_settings=
                inference_settings=uma.PROFILE,water_radius_A=water_radius,
                reference=ref, sampled_path_max_label=top, product_label=last,
                ts_is_certified=False,
-               n_transplant=len(transplant), total_charge=qtot,
+               n_transplant=len(transplant), total_charge=qtot, multiplicity=multiplicity,
                geometry_reports=reports, E_eV=E,
                dE_act_kcal=dEa, dE_rxn_kcal=dErxn,
                quantity="reference_potential_energy_gaps_on_scan_geometries",
@@ -129,7 +132,7 @@ def full_system_barrier(path_dir, out, *, model="uma-s-1p2", inference_settings=
                note="Full-system MLIP on scan geometries with one fixed bulk environment; "
                     "no certified saddle or activation free energy. Water trimming, if used, "
                     "requires energy-gap sensitivity checks.")
-    Path(out).write_text(json.dumps(res, indent=2) + "\n")
+    atomic_json(Path(out), res)
     if dEa is not None:
         print(f"\nΔE‡ = {dEa:.1f} kcal/mol   ΔE_rxn = {dErxn:+.1f} kcal/mol  -> {out}", flush=True)
     return res

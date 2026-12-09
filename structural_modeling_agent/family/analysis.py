@@ -60,11 +60,61 @@ def display_labels(directory,jobs):
     return labels
 
 
+_MIN_PROMOTION_IPTM = 0.5
+_MIN_PROMOTION_PLDDT = 0.5
+
+
+def is_viable_candidate(row: dict) -> bool:
+    """Return False when a candidate has explicit identity, clash, seating, or confidence failure."""
+    if row.get("weighted_attack_angle_deg") is None:
+        return False
+    if row.get("valid_poses") is not None and int(row["valid_poses"]) <= 0:
+        return False
+    if row.get("identity_pass_poses") is not None and int(row["identity_pass_poses"]) <= 0:
+        return False
+    if row.get("holo_seating_status") == "warning_seating_artifact":
+        return False
+    if row.get("mean_iptm") is not None and float(row["mean_iptm"]) < _MIN_PROMOTION_IPTM:
+        return False
+    if row.get("mean_plddt") is not None and float(row["mean_plddt"]) < _MIN_PROMOTION_PLDDT:
+        return False
+    return True
+
+
+def candidate_rank_key(row: dict, label: str = "") -> tuple:
+    """Rank viable, near-attack, ideal-angle-aligned ensembles ahead of decoys."""
+    viable = 0 if is_viable_candidate(row) else 1
+    naf = row.get("near_attack_fraction")
+    hdist = row.get("harmonic_distance_A")
+    if naf is not None:
+        near_rank = 0 if float(naf) > 0.0 else 1
+    elif hdist is not None:
+        near_rank = 0 if float(hdist) <= 6.0 else 1
+    else:
+        near_rank = 1
+
+    dev = row.get("weighted_angle_deviation_deg")
+    ideal = row.get("ideal_angle")
+    angle = row.get("weighted_attack_angle_deg")
+    if dev is not None:
+        angle_term = float(dev)
+    elif ideal is not None and angle is not None:
+        angle_term = abs(float(angle) - float(ideal))
+    elif angle is not None:
+        angle_term = -float(angle)
+    else:
+        angle_term = 999.0
+
+    dist_term = float(hdist) if hdist is not None else 999.0
+    return (viable, near_rank, angle_term, dist_term, label)
+
+
 def comparison_figure(rows,labels,step):
     """One named enzyme per row; no text annotations can shrink the axes."""
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FixedLocator,FuncFormatter,NullFormatter
-    rows=sorted(rows,key=lambda row:(-row['weighted_attack_angle_deg'],labels[row['accession']]))
+    rows=[r for r in rows if r.get('weighted_attack_angle_deg') is not None and r.get('harmonic_distance_A') is not None]
+    rows=sorted(rows,key=lambda row:candidate_rank_key(row,labels[row['accession']]))
     count=len(rows);height=max(5,2.5+.43*count)
     fig,(angles,distances)=plt.subplots(1,2,figsize=(14,height),sharey=True,gridspec_kw={'width_ratios':[1,1]})
     fig.subplots_adjust(left=.36,right=.97,top=1-.95/height,bottom=.8/height,wspace=.22)
@@ -122,8 +172,31 @@ def refresh_family_analysis(directory):
         labels=display_labels(directory,jobs)
         for path in files:
             result=json.loads(path.read_text());job=result['job'];analysis=result['analysis'];raw=analysis['poses']
-            score=weighted_attack_angle([p['distance_A'] for p in raw],[p['angle_deg'] for p in raw])
-            mode=near_attack_mode([p['distance_A'] for p in raw],[p['angle_deg'] for p in raw])
+            valid_raw=[p for p in raw if not p.get('identity_issues') and not p.get('steric_clash')]
+            geom_saved=analysis.get('geometry') or {}
+            ideal_angle=analysis.get('ideal_angle')
+            if valid_raw:
+                score=weighted_attack_angle([p['distance_A'] for p in valid_raw],[p['angle_deg'] for p in valid_raw])
+                mode=near_attack_mode([p['distance_A'] for p in valid_raw],[p['angle_deg'] for p in valid_raw])
+                score['n_poses']=len(raw)
+                score['valid_poses']=len(valid_raw)
+                score['clashing_poses']=sum(bool(p.get('steric_clash')) for p in raw)
+                if ideal_angle is not None:
+                    inv_tot=sum(1/p['distance_A'] for p in valid_raw)
+                    score['weighted_angle_deviation_deg']=sum(abs(p['angle_deg']-float(ideal_angle))/p['distance_A'] for p in valid_raw)/inv_tot
+                else:
+                    score['weighted_angle_deviation_deg']=geom_saved.get('weighted_angle_deviation_deg')
+                mode['near_attack_fraction']=mode['n_near_attack_poses']/len(raw) if raw else 0.0
+            else:
+                score={'weighted_attack_angle_deg':None,'harmonic_distance_A':None,'weighted_angle_deviation_deg':None,
+                       'n_poses':len(raw),'valid_poses':0,'clashing_poses':sum(bool(p.get('steric_clash')) for p in raw)}
+                mode={'near_attack_threshold_A':4.0,'n_near_attack_poses':0,'near_attack_fraction':0.0,
+                      'near_mode_weighted_angle_deg':None,'near_mode_harmonic_distance_A':None}
+            conf_pool=valid_raw or raw
+            iptms=[p['iptm'] for p in conf_pool if 'iptm' in p]
+            plddts=[p['complex_plddt'] for p in conf_pool if 'complex_plddt' in p]
+            score['mean_iptm']=round(sum(iptms)/len(iptms),4) if iptms else geom_saved.get('mean_iptm')
+            score['mean_plddt']=round(sum(plddts)/len(plddts),4) if plddts else geom_saved.get('mean_plddt')
             label=labels[job['accession']];step=job['step']
             discovery_run_id=job.get('discovery_run_id',directory.parent.name)
             total=sum(1/p['distance_A'] for p in raw)
@@ -133,11 +206,13 @@ def refresh_family_analysis(directory):
                     'normalized_inverse_distance_weight':(1/pose['distance_A'])/total,
                     'nucleophile_to_pocket_A':pose.get('nucleophile_to_pocket_A'),
                     'ligand_to_pocket_A':pose.get('ligand_to_pocket_A'),'pocket_localized':pose.get('pocket_localized'),
+                    'steric_clash':bool(pose.get('steric_clash',False)),
+                    'iptm':pose.get('iptm'),'complex_plddt':pose.get('complex_plddt'),
                     'identity_pass':not pose['identity_issues'],'path':pose['path']})
             holo = analysis.get('holo_seating') or {}
             summaries.append({'discovery_run_id':discovery_run_id,'enzyme_name':job['enzyme_name'],'accession':job['accession'],'family_id':job['family_id'],
                 'analysis_arm':job.get('analysis_arm','unrestrained'),
-                'step':step,**score,
+                'step':step,'ideal_angle':ideal_angle,**score,
                 'near_attack_threshold_A':mode['near_attack_threshold_A'],'n_near_attack_poses':mode['n_near_attack_poses'],
                 'near_attack_fraction':mode['near_attack_fraction'],
                 'near_mode_weighted_angle_deg':mode['near_mode_weighted_angle_deg'],
@@ -161,7 +236,9 @@ def refresh_family_analysis(directory):
             mode_angle=mode['near_mode_weighted_angle_deg']
             mode_text=(f"first-mode angle {mode_angle:.2f}° (n={mode['n_near_attack_poses']})" if mode_angle is not None
                 else f"no near-attack mode (n={mode['n_near_attack_poses']})")
-            fig.suptitle(f"{label} — step {step}\nWeighted angle {score['weighted_attack_angle_deg']:.2f}°; harmonic distance {score['harmonic_distance_A']:.2f} Å; n={len(raw)}\n"
+            w_ang = f"{score['weighted_attack_angle_deg']:.2f}°" if score.get('weighted_attack_angle_deg') is not None else "n/a"
+            h_dst = f"{score['harmonic_distance_A']:.2f} Å" if score.get('harmonic_distance_A') is not None else "n/a"
+            fig.suptitle(f"{label} — step {step}\nWeighted angle {w_ang}; harmonic distance {h_dst}; valid={score.get('valid_poses', len(raw))}/{len(raw)}\n"
                 f"near-attack fraction (≤{mode['near_attack_threshold_A']:.0f} Å) {mode['near_attack_fraction']:.0%}; {mode_text}",fontsize=9)
             for extension in ['png','svg']:
                 target=folder/('step_'+str(step)+'.'+extension)
@@ -240,8 +317,14 @@ def export_family_report(directory: Path, summaries: list[dict]) -> Path:
                 "step": row["step"],
                 "analysis_arm": row.get("analysis_arm", "unrestrained"),
                 "weighted_attack_angle_deg": row.get("weighted_attack_angle_deg"),
+                "weighted_angle_deviation_deg": row.get("weighted_angle_deviation_deg"),
+                "ideal_angle": row.get("ideal_angle"),
                 "harmonic_distance_A": row.get("harmonic_distance_A"),
                 "n_poses": row.get("n_poses"),
+                "valid_poses": row.get("valid_poses"),
+                "clashing_poses": row.get("clashing_poses"),
+                "mean_iptm": row.get("mean_iptm"),
+                "mean_plddt": row.get("mean_plddt"),
                 "near_attack_threshold_A": row.get("near_attack_threshold_A"),
                 "n_near_attack_poses": row.get("n_near_attack_poses"),
                 "near_attack_fraction": row.get("near_attack_fraction"),

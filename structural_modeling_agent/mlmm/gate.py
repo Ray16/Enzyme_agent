@@ -542,10 +542,26 @@ def _check_clashes(structure: Structure, spec: MLMMSpec, report: GateReport) -> 
         a for a in structure.heavy
         if float(np.linalg.norm(a.xyz - centre.xyz)) <= spec.active_site_radius + 4.0
     ]
+    metal_elements = frozenset({"MG", "MN", "ZN", "FE", "CA", "CO", "CU", "NI", "MO", "W", "V", "K", "NA"})
     worst: tuple[float, str] | None = None
     for i, a in enumerate(local):
         for b in local[i + 1:]:
             if a.residue_key == b.residue_key:
+                continue
+            # Exclude covalently bonded peptide backbone C(i)-N(i+1) on the same chain
+            if a.chain == b.chain and abs(a.resseq - b.resseq) == 1:
+                if (a.resseq + 1 == b.resseq and a.name == "C" and b.name == "N") or (
+                    b.resseq + 1 == a.resseq and b.name == "C" and a.name == "N"
+                ):
+                    continue
+            # Exclude disulfide bonds SG-SG between CYS/CYX residues
+            if (
+                a.name == "SG" and b.name == "SG"
+                and a.resname in {"CYS", "CYX"} and b.resname in {"CYS", "CYX"}
+            ):
+                continue
+            # Exclude metal-donor coordination contacts (checked separately above)
+            if a.element in metal_elements or b.element in metal_elements:
                 continue
             d = float(np.linalg.norm(a.xyz - b.xyz))
             if d < CLASH_DISTANCE and (worst is None or d < worst[0]):

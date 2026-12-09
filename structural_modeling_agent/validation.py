@@ -87,8 +87,30 @@ def _substrate_spec(item):
     molecule = Chem.MolFromSmiles(item.get("modeling_smiles", ""))
     if molecule is None or not item.get("modeling_smiles"):
         raise ValueError("each substrate needs valid modeling SMILES")
-    if Chem.FindMolChiralCenters(molecule, includeUnassigned=True) and any(
-            label == "?" for _, label in Chem.FindMolChiralCenters(molecule, includeUnassigned=True)):
+
+    def _resonance_equivalent_oxygens(index):
+        atom = molecule.GetAtomWithIdx(index)
+        if atom.GetAtomicNum() != 15:
+            return False
+        terminal = [
+            n for n in atom.GetNeighbors()
+            if n.GetAtomicNum() == 8 and n.GetDegree() == 1 and n.GetIsotope() == 0
+        ]
+        return (
+            len(terminal) >= 2
+            and any(n.GetFormalCharge() == -1 for n in terminal)
+            and any(
+                molecule.GetBondBetweenAtoms(index, n.GetIdx()).GetBondType() == Chem.BondType.DOUBLE
+                for n in terminal
+            )
+        )
+
+    centers = [
+        (idx, label)
+        for idx, label in Chem.FindMolChiralCenters(molecule, includeUnassigned=True)
+        if not (label == "?" and _resonance_equivalent_oxygens(idx))
+    ]
+    if any(label == "?" for _, label in centers):
         raise ValueError("modeling stereochemistry is unspecified")
     return {"component_index": item["component_index"], "role": item["role"],
             "include_in_model": item.get("include_in_model", True),
@@ -720,6 +742,9 @@ def _check_ligand_environment(by_chain, plan, entities):
             raise LookupError("protein atoms are absent")
         from scipy.spatial import cKDTree
         protein_tree = cKDTree(np.asarray(protein_coords))
+        cofactor_chains = {e["chain"] for e in entities if e["kind"] == "cofactor"}
+        cofactor_coords = [a["xyz"] for ch in cofactor_chains for _, a in by_chain.get(ch, ())]
+        cofactor_tree = cKDTree(np.asarray(cofactor_coords)) if cofactor_coords else None
         for chain in sorted(substrate_chains):
             ligand_entries = by_chain.get(chain, ())
             if not ligand_entries:
@@ -729,9 +754,20 @@ def _check_ligand_environment(by_chain, plan, entities):
             distances = np.atleast_1d(distances)
             contacts = int((distances <= radius).sum())
             overlaps = int((distances < clash_distance).sum())
-            checks.append(_check(f"environment.{chain}", "pass" if contacts >= minimum and overlaps <= maximum else "fail",
-                                 "ligand-protein contacts and heavy-atom overlaps", contact_atoms=contacts,
-                                 clashing_atoms=overlaps, minimum_distance_A=float(distances.min())))
+            cof_overlaps = 0
+            cof_min = None
+            if cofactor_tree is not None:
+                cof_dists, _ = cofactor_tree.query(ligand_xyz, k=1)
+                cof_dists = np.atleast_1d(cof_dists)
+                cof_overlaps = int((cof_dists < clash_distance).sum())
+                cof_min = float(cof_dists.min())
+            total_overlaps = overlaps + cof_overlaps
+            checks.append(_check(f"environment.{chain}", "pass" if contacts >= minimum and total_overlaps <= maximum else "fail",
+                                 "ligand-protein and ligand-cofactor contacts and heavy-atom overlaps",
+                                 contact_atoms=contacts, clashing_atoms=total_overlaps,
+                                 protein_clashing_atoms=overlaps, cofactor_clashing_atoms=cof_overlaps,
+                                 minimum_distance_A=float(distances.min()),
+                                 **({"minimum_cofactor_distance_A": cof_min} if cof_min is not None else {})))
     except LookupError as exc:
         checks.append(_check("ligand_environment", "abstain", str(exc)))
     except (KeyError, TypeError, ValueError) as exc:

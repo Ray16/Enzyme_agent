@@ -48,7 +48,7 @@ def valid_csv(path,sequence):
         if metadata.get('csv_sha256')!=digest(path.read_bytes()) or metadata.get('sequence_sha256')!=digest(sequence.encode()):
             return False
         rows=list(csv.DictReader(Path(path).open()))
-        return len(rows)>1 and rows[0].get('sequence')==sequence and all(
+        return len(rows)>=1 and rows[0].get('sequence')==sequence and all(
             row.get('key')=='-1' and bool(row.get('sequence')) for row in rows)
     except (OSError,ValueError):return False
 

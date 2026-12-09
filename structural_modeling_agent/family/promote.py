@@ -21,6 +21,7 @@ from enzyme_core.state_store import atomic_write_json
 from ..barrier.parameters import DEFAULT_GAFF2_POLARIZABILITY_OVERRIDES
 from ..barrier.prep_cofold import asset_dir
 from ..validation import file_digest
+from .analysis import candidate_rank_key, is_viable_candidate
 
 DEFAULT_PREP_PYTHON = os.environ.get(
     "ENZYME_MD_PREP_PYTHON",
@@ -33,21 +34,41 @@ DEFAULT_MD_PYTHON = os.environ.get(
 
 
 def _select_best_pose(complete_json: Path) -> dict[str, Any]:
-    """Select the closest-attack-distance identity-passing pose from a complete.json."""
+    """Select the best identity-passing, clash-free pose from a complete.json."""
     payload = json.loads(complete_json.read_text())
-    poses = (payload.get("analysis") or {}).get("poses") or []
+    analysis = payload.get("analysis") or {}
+    poses = analysis.get("poses") or []
     if not poses:
         raise ValueError(f"No poses recorded in {complete_json}")
-    valid = [p for p in poses if not p.get("identity_issues")]
-    pool = valid or poses
-    best = min(pool, key=lambda p: float(p.get("distance_A", float("inf"))))
+    valid = [p for p in poses if not p.get("identity_issues") and not p.get("steric_clash")]
+    if not valid:
+        raise ValueError(f"No identity-passing, clash-free poses available in {complete_json}")
+    confident = [
+        p for p in valid
+        if (p.get("iptm") is None or float(p["iptm"]) >= 0.5)
+        and (p.get("complex_plddt") is None or float(p["complex_plddt"]) >= 0.5)
+    ]
+    pool = confident or valid
+    ideal = analysis.get("ideal_angle")
+
+    def _pose_key(p: dict[str, Any]) -> tuple:
+        dist = float(p.get("distance_A", float("inf")))
+        angle = float(p.get("angle_deg", 0.0))
+        near_rank = 0 if dist <= 4.5 else 1
+        angle_term = abs(angle - float(ideal)) if ideal is not None else -angle
+        return (near_rank, angle_term, dist)
+
+    best = min(pool, key=_pose_key)
     pdb_path = Path(best["path"]).resolve()
     return {
         "pose_path": str(pdb_path),
         "pose_sha256": file_digest(pdb_path) if pdb_path.is_file() else None,
         "distance_A": float(best["distance_A"]),
         "angle_deg": float(best["angle_deg"]),
-        "identity_pass": not bool(best.get("identity_issues")),
+        "identity_pass": True,
+        "steric_clash": False,
+        **({"iptm": best["iptm"]} if "iptm" in best else {}),
+        **({"complex_plddt": best["complex_plddt"]} if "complex_plddt" in best else {}),
     }
 
 
@@ -81,8 +102,7 @@ def promote_family_cofold(
         for st in cand.get("steps", []):
             if st.get("step") != step or st.get("analysis_arm", "unrestrained") != arm:
                 continue
-            angle = st.get("weighted_attack_angle_deg")
-            if angle is None:
+            if not is_viable_candidate(st):
                 continue
             matching.append(
                 {
@@ -93,9 +113,7 @@ def promote_family_cofold(
                 }
             )
 
-    matching.sort(
-        key=lambda row: (-float(row["weighted_attack_angle_deg"]), float(row.get("harmonic_distance_A", 999.0)))
-    )
+    matching.sort(key=lambda row: candidate_rank_key(row, str(row.get("accession", ""))))
     selected = matching[:top_k]
 
     dest = Path(out_dir).resolve() if out_dir else root / "promotion"

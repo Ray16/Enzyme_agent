@@ -15,6 +15,83 @@ from ..validation import _angle, _protein_completeness, _read_structure, compone
 # (works for any metalloenzyme: Mg, Mn, Zn, Fe, Ca, Co, Cu, Ni, Mo, W, etc.).
 _METAL_ELEMENTS = frozenset({"MG", "MN", "ZN", "FE", "CA", "CO", "CU", "NI", "MO", "W", "V", "K", "NA"})
 _POLAR_COORD_ELEMENTS = frozenset({"O", "N", "S", "P"})
+_STERIC_CLASH_CUTOFF_A = 1.5
+
+
+def _load_pose_confidence(pred_path: Path) -> dict:
+    """Load Boltz-2 per-model confidence JSON adjacent to a prediction structure, if present."""
+    candidates = [
+        pred_path.with_name(f"confidence_{pred_path.stem}.json"),
+        pred_path.parent / f"confidence_{pred_path.stem}.json",
+    ]
+    for conf_path in candidates:
+        if conf_path.is_file():
+            try:
+                raw = json.loads(conf_path.read_text())
+            except (OSError, ValueError):
+                continue
+            out = {"confidence_available": True}
+            for key in (
+                "confidence_score", "ptm", "iptm", "ligand_iptm",
+                "protein_iptm", "complex_plddt", "complex_iplddt",
+                "complex_pde", "complex_ipde",
+            ):
+                val = raw.get(key)
+                if isinstance(val, (int, float)) and math.isfinite(val):
+                    out[key] = float(val)
+            return out
+    return {"confidence_available": False}
+
+
+def _pose_clash_metrics(atoms, by_chain, entities, ligand_atom_maps, attack_distance: float) -> dict:
+    """Detect severe heavy-atom steric overlaps involving substrates (< 1.5 A)."""
+    import numpy as np
+
+    protein_xyz = np.array([v["xyz"] for v in atoms.values() if v.get("protein")])
+    sub_set = set(ligand_atom_maps or {})
+    cofactor_chains = []
+    substrate_chains = []
+    for val in (entities or {}).values():
+        chains = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
+        for ch in chains:
+            chain_atoms = by_chain.get(ch, ())
+            if not chain_atoms:
+                continue
+            if ch in sub_set:
+                substrate_chains.append(ch)
+            else:
+                elems = {str(v.get("element", "")).upper() for _, v in chain_atoms}
+                if not (elems <= _METAL_ELEMENTS):
+                    cofactor_chains.append(ch)
+
+    min_sub_prot = None
+    min_sub_cof = None
+    cof_xyz = (
+        np.array([v["xyz"] for ch in cofactor_chains for _, v in by_chain.get(ch, ())])
+        if cofactor_chains
+        else np.empty((0, 3))
+    )
+    for ch in substrate_chains:
+        s_xyz = np.array([v["xyz"] for _, v in by_chain.get(ch, ())])
+        if not len(s_xyz):
+            continue
+        if len(protein_xyz):
+            d_sp = float(np.linalg.norm(protein_xyz[:, None, :] - s_xyz[None, :, :], axis=2).min())
+            min_sub_prot = d_sp if min_sub_prot is None else min(min_sub_prot, d_sp)
+        if len(cof_xyz):
+            d_sc = float(np.linalg.norm(cof_xyz[:, None, :] - s_xyz[None, :, :], axis=2).min())
+            min_sub_cof = d_sc if min_sub_cof is None else min(min_sub_cof, d_sc)
+
+    clashing = (
+        attack_distance < _STERIC_CLASH_CUTOFF_A
+        or (min_sub_prot is not None and min_sub_prot < _STERIC_CLASH_CUTOFF_A)
+        or (min_sub_cof is not None and min_sub_cof < _STERIC_CLASH_CUTOFF_A)
+    )
+    return {
+        "min_substrate_protein_A": round(min_sub_prot, 3) if min_sub_prot is not None else None,
+        "min_substrate_cofactor_A": round(min_sub_cof, 3) if min_sub_cof is not None else None,
+        "steric_clash": bool(clashing),
+    }
 
 
 def _holo_seating_metrics(atoms, by_chain, entities):
@@ -183,6 +260,8 @@ def _analyze_single_prediction(args):
         "identity_issues": issues,
         "nucleophile": ref,
         **_holo_seating_metrics(atoms, by_chain, entities),
+        **_pose_clash_metrics(atoms, by_chain, entities, ligand_atom_maps, distance),
+        **_load_pose_confidence(path),
     }
     if pocket_protocol:
         contacts = {(chain, str(number)) for chain, number in pocket_protocol["contacts"]}
@@ -215,9 +294,13 @@ def analyze_outputs(job, receipt, *, max_workers=None):
         spec = geometry[participant]
         if spec["kind"] == "cofactor":
             return [(entities[spec["ccd"]][0], spec["atom"])]
-        chain = entities[spec["role"]]
-        mapping = source["ligand_atom_maps"][chain]["atoms"]
-        return [(chain, mapping[str(index)]["name"]) for index in spec["reactive_atom_indices"]]
+        chain_entry = entities[spec["role"]]
+        chains_for_role = chain_entry if isinstance(chain_entry, list) else [chain_entry]
+        refs = []
+        for chain in chains_for_role:
+            mapping = source["ligand_atom_maps"][chain]["atoms"]
+            refs.extend((chain, mapping[str(index)]["name"]) for index in spec["reactive_atom_indices"])
+        return refs
 
     centers = references("electrophile")
     leaving = references("leaving_group")
@@ -245,15 +328,65 @@ def analyze_outputs(job, receipt, *, max_workers=None):
             poses = list(pool.map(_analyze_single_prediction, tasks))
     else:
         poses = [_analyze_single_prediction(t) for t in tasks]
-    score = weighted_attack_angle([p["distance_A"] for p in poses], [p["angle_deg"] for p in poses])
+    from ..proxies.attack_angle import near_attack_mode, weighted_attack_angle
+
+    valid_poses = [p for p in poses if not p["identity_issues"] and not p.get("steric_clash")]
+    ideal_angle = geometry.get("ideal_angle")
+    if valid_poses:
+        dists = [p["distance_A"] for p in valid_poses]
+        angles = [p["angle_deg"] for p in valid_poses]
+        score = weighted_attack_angle(dists, angles)
+        mode = near_attack_mode(dists, angles)
+        if ideal_angle is not None and math.isfinite(float(ideal_angle)):
+            target = float(ideal_angle)
+            inv_total = sum(1.0 / d for d in dists)
+            score["weighted_angle_deviation_deg"] = (
+                sum(abs(a - target) / d for a, d in zip(angles, dists)) / inv_total
+            )
+        else:
+            score["weighted_angle_deviation_deg"] = None
+        score.update({
+            "n_poses": len(poses),
+            "valid_poses": len(valid_poses),
+            "clashing_poses": sum(bool(p.get("steric_clash")) for p in poses),
+            "near_attack_threshold_A": mode["near_attack_threshold_A"],
+            "n_near_attack_poses": mode["n_near_attack_poses"],
+            "near_attack_fraction": mode["n_near_attack_poses"] / len(poses) if poses else 0.0,
+            "near_mode_weighted_angle_deg": mode["near_mode_weighted_angle_deg"],
+            "near_mode_harmonic_distance_A": mode["near_mode_harmonic_distance_A"],
+        })
+    else:
+        score = {
+            "weighted_attack_angle_deg": None,
+            "harmonic_distance_A": None,
+            "weighted_angle_deviation_deg": None,
+            "n_poses": len(poses),
+            "valid_poses": 0,
+            "clashing_poses": sum(bool(p.get("steric_clash")) for p in poses),
+            "near_attack_threshold_A": 4.0,
+            "n_near_attack_poses": 0,
+            "near_attack_fraction": 0.0,
+            "near_mode_weighted_angle_deg": None,
+            "near_mode_harmonic_distance_A": None,
+        }
+    conf_pool = valid_poses or poses
+    iptms = [p["iptm"] for p in conf_pool if "iptm" in p]
+    plddts = [p["complex_plddt"] for p in conf_pool if "complex_plddt" in p]
+    cscores = [p["confidence_score"] for p in conf_pool if "confidence_score" in p]
+    score["mean_iptm"] = round(sum(iptms) / len(iptms), 4) if iptms else None
+    score["mean_plddt"] = round(sum(plddts) / len(plddts), 4) if plddts else None
+    score["mean_confidence_score"] = round(sum(cscores) / len(cscores), 4) if cscores else None
+
     holo_seating = _summarize_holo_seating(poses)
     return {
         "poses": poses,
         "geometry": score,
         "holo_seating": holo_seating,
         "identity_pass_poses": sum(not p["identity_issues"] for p in poses),
+        "valid_poses": len(valid_poses),
+        "clashing_poses": score["clashing_poses"],
         **({"pocket_localized_poses": sum(p["pocket_localized"] for p in poses)} if pocket_protocol else {}),
         "step": job["step"],
-        "ideal_angle": geometry.get("ideal_angle"),
+        "ideal_angle": ideal_angle,
         "scope": "Raw step-specific structural observations; no enzyme-activity threshold or cross-step activity ranking.",
     }

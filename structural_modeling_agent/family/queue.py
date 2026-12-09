@@ -124,7 +124,13 @@ def render_jobs(run_dir, handoff, directory, candidates=None, *, samples=None, s
                         for _ in range(cofactor["count"]):
                             entities.setdefault(cofactor["ccd"], []).append(next(labels))
                     for substrate in modeled_substrates(model):
-                        entities[substrate["role"]] = next(labels)
+                        role = substrate["role"]
+                        chain_id = next(labels)
+                        if role in entities:
+                            existing = entities[role]
+                            entities[role] = existing + [chain_id] if isinstance(existing, list) else [existing, chain_id]
+                        else:
+                            entities[role] = chain_id
                     jobs.append({
                         **member,
                         "id": job_id,
