@@ -149,7 +149,7 @@ def _verify(out, expected, *, required_ligand_chains=None, expected_length=None)
     for path in files:
         if use_biotite:
             atoms = get_structure(CIFFile.read(path), model=1)
-            aa_mask = filter_amino_acids(atoms)
+            aa_mask = filter_amino_acids(atoms) & (~atoms.hetero)
             protein = atoms[aa_mask]
             non_protein = atoms[~aa_mask]
             if (not len(protein) or not np.isfinite(atoms.coord).all()

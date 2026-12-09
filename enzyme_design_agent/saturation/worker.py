@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from .campaign import target_samples_for_job
 from .evaluate import verified_paths, verify_outputs
 from .msa import valid_cache
 
@@ -57,7 +58,8 @@ def run(manifest_path,cache,max_sequence_length=None):
         ran=False;cooldown=False
         for job in jobs:
             ident=job['id'];config=out/'inputs'/(ident+'.yaml')
-            if verified_paths(out,job,m['n_samples']) is not None:continue
+            n_samples = target_samples_for_job(m, job)
+            if verified_paths(out,job,n_samples) is not None:continue
             if not config.exists():continue
             cfg=json.loads(config.read_text());protein=next(e['protein'] for e in cfg['sequences'] if 'protein' in e)
             if protein['sequence']!=job['sequence'] or not valid_cache(Path(protein['msa']),job['sequence']):
@@ -72,7 +74,7 @@ def run(manifest_path,cache,max_sequence_length=None):
             current_claim=claim
             atomic_json(claim/'owner.json',owner)
             try:
-                if verify_outputs(out,job,candidates[job['candidate']],m['n_samples']):continue
+                if verify_outputs(out,job,candidates[job['candidate']],n_samples):continue
                 result=out/'results'/ident
                 attempt=previous['count']+1
                 if result.exists():
@@ -80,7 +82,7 @@ def run(manifest_path,cache,max_sequence_length=None):
                     result.rename(archive)
                     atomic_json(archive/'replacement_reason.json',{'reason':'Incomplete output set','next_attempt':attempt})
                 argv=[sys.executable,'-u','-m','enzyme_design_agent.saturation.predict','predict',str(config),
-                      '--out_dir',str(result),'--cache',cache,'--diffusion_samples',str(m['n_samples']),
+                      '--out_dir',str(result),'--cache',cache,'--diffusion_samples',str(n_samples),
                       '--max_parallel_samples','1','--output_format','pdb','--accelerator','gpu','--devices','1',
                       '--num_workers','0','--preprocessing-threads','1','--seed',str(m['seed']),
                       '--recycling_steps','3','--sampling_steps','200']
@@ -93,7 +95,7 @@ def run(manifest_path,cache,max_sequence_length=None):
                     record['predictor_pid']=child.pid;atomic_json(ap,record)
                     rc=child.wait()
                 child=None;ran=True
-                complete=verify_outputs(out,job,candidates[job['candidate']],m['n_samples'])
+                complete=verify_outputs(out,job,candidates[job['candidate']],n_samples)
                 record.update(finished=time.time(),returncode=rc,complete=complete,retry_after=0 if complete else time.time()+120)
                 atomic_json(ap,record)
                 failures=0 if complete else failures+1

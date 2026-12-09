@@ -190,6 +190,83 @@ class TestPocketControlAndMultiRoundUpgrades(unittest.TestCase):
             self.assertEqual(manifest["seed"], 17)
             self.assertEqual(manifest["stage_plan"]["coarse_samples"], 1)
             self.assertEqual(manifest["stage_plan"]["confirm_samples"], 10)
+            self.assertEqual(manifest["stage_plan"]["active_stage"], 1)
+
+            from enzyme_design_agent.saturation.campaign import (
+                promote_stage2, target_samples_for_job,
+            )
+            wt_job = next(j for j in manifest["jobs"] if j["mutation"] == "WT")
+            mut_jobs = [j for j in manifest["jobs"] if j["mutation"] != "WT"]
+            self.assertEqual(target_samples_for_job(manifest, wt_job), 1)
+            self.assertEqual(target_samples_for_job(manifest, mut_jobs[0]), 1)
+
+            promoted = promote_stage2(tmp / "camp_out" / "manifest.json", [mut_jobs[0]["id"]])
+            self.assertEqual(promoted["stage_plan"]["active_stage"], 2)
+            self.assertEqual(target_samples_for_job(promoted, wt_job), 10)
+            self.assertEqual(target_samples_for_job(promoted, mut_jobs[0]), 10)
+            if len(mut_jobs) > 1:
+                self.assertEqual(target_samples_for_job(promoted, mut_jobs[1]), 1)
+
+    def test_async_polling_deduplicates_ledger_and_apnovo_logs_designs(self):
+        from enzyme_design_agent.ledger import (
+            append_design_records, read_design_ledger, records_from_tool_result,
+        )
+        from enzyme_design_agent.tools.alphaprotein_novo import get_de_novo_design_status
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Polling a completed DISCO/RFD4 job twice must not duplicate rows
+            disco_res = {
+                "status": "success",
+                "data": {
+                    "designs": [
+                        {"design_id": "d1", "sequence": "ACDEFGHIKLM", "pdb": "/tmp/d1.pdb"},
+                    ],
+                },
+            }
+            recs = records_from_tool_result("get_disco_design_status", disco_res)
+            self.assertEqual(len(recs), 1)
+            append_design_records(tmp, recs)
+            append_design_records(tmp, recs)  # second poll
+            rows = read_design_ledger(tmp)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["design_id"], "d1")
+
+            # 2. AP Novo get_de_novo_design_status extracts designs from CIFs and deduplicates
+            job_dir = tmp / "apnovo_job"
+            gen_dir = job_dir / "01_generation"
+            gen_dir.mkdir(parents=True)
+            (job_dir / "state.json").write_text(json.dumps({"pid": 99999999, "start_ticks": "0"}))
+            cif_text = (
+                "data_ap1\n"
+                "loop_\n"
+                "_atom_site.group_PDB\n"
+                "_atom_site.id\n"
+                "_atom_site.label_atom_id\n"
+                "_atom_site.label_comp_id\n"
+                "_atom_site.auth_asym_id\n"
+                "_atom_site.auth_seq_id\n"
+                "_atom_site.Cartn_x\n"
+                "_atom_site.Cartn_y\n"
+                "_atom_site.Cartn_z\n"
+                "ATOM 1 N ALA A 1 0.0 0.0 0.0\n"
+                "ATOM 2 CA ALA A 1 1.4 0.0 0.0\n"
+                "ATOM 3 C ALA A 1 2.0 1.3 0.0\n"
+                "ATOM 4 N GLY A 2 3.3 1.3 0.0\n"
+                "ATOM 5 CA GLY A 2 4.0 2.5 0.0\n"
+                "ATOM 6 C GLY A 2 5.4 2.5 0.0\n"
+            )
+            (gen_dir / "ap1.cif").write_text(cif_text)
+            status = get_de_novo_design_status(str(job_dir))
+            self.assertEqual(status["status"], "success")
+            self.assertEqual(len(status["data"]["designs"]), 1)
+            self.assertEqual(status["data"]["designs"][0]["sequence"], "AG")
+            ap_recs = records_from_tool_result("get_de_novo_design_status", status)
+            append_design_records(tmp, ap_recs)
+            append_design_records(tmp, ap_recs)  # second poll
+            rows_after = read_design_ledger(tmp)
+            self.assertEqual(len(rows_after), 2)
+            self.assertEqual({r["design_id"] for r in rows_after}, {"d1", "ap1"})
 
 
 if __name__ == "__main__":

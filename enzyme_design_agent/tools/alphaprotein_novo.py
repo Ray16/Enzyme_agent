@@ -361,6 +361,28 @@ def _collect_designs(campaign_dir: Path) -> dict:
     }
 
 
+def _collect_design_rows(campaign_dir: Path, max_rows: int = 50) -> list[dict]:
+    """Extract validated ``(design_id, sequence, structure_path)`` rows from AP Novo CIF outputs."""
+    reseq_dir = campaign_dir / "02_resequence"
+    gen_dir = campaign_dir / "01_generation"
+    cifs: list[Path] = []
+    if reseq_dir.is_dir():
+        cifs = sorted(reseq_dir.glob("*_reseq.cif"))
+    if not cifs and gen_dir.is_dir():
+        cifs = sorted(p for p in gen_dir.glob("*.cif") if not p.name.endswith("_motif.cif"))
+    rows: list[dict] = []
+    for cif in cifs[:max_rows]:
+        ok, seq, _err = _validate_apnovo_cif(cif)
+        if ok and seq:
+            rows.append({
+                "design_id": cif.stem,
+                "sequence": seq,
+                "sequence_length": len(seq),
+                "structure_path": str(cif),
+            })
+    return rows
+
+
 def _stage_log_tail(campaign_dir: Path, n_chars: int = 600) -> dict:
     """Tail of each stage log -- the useful part when a stage fails."""
     tails = {}
@@ -1161,6 +1183,7 @@ def get_de_novo_design_status(job_dir: str, max_rows: int = 50) -> dict:
             "suggestions": ["Poll again later; do not relaunch while running."],
         }
     if any(counts.values()):
+        design_rows = _collect_design_rows(d, max_rows=max_rows)
         return {
             "status": "success",
             "summary": (
@@ -1171,6 +1194,7 @@ def get_de_novo_design_status(job_dir: str, max_rows: int = 50) -> dict:
                 "job_dir": str(d),
                 "campaign_dir": str(d),
                 "artifact_counts": counts,
+                "designs": design_rows,
                 "evaluation_rows": rows,
                 "n_evaluated": n_rows,
                 "provenance": state.get("provenance"),

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from .campaign import target_samples_for_job
 from .evaluate import verified_paths
 from .worker import atomic_json
 
@@ -174,7 +175,7 @@ def coordinate(config_path):
             completed=[];ready=[];pending=[];terminal=[];claimed=[]
             for job in m['jobs']:
                 ident=job['id']
-                if verified_paths(out,job,m['n_samples']) is not None:completed.append(ident);continue
+                if verified_paths(out,job,target_samples_for_job(m,job)) is not None:completed.append(ident);continue
                 ap=out/'attempts'/(ident+'.json')
                 attempt=json.loads(ap.read_text()) if ap.exists() else {}
                 if attempt.get('count',0)>=3:terminal.append(ident);continue

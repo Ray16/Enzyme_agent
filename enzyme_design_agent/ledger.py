@@ -43,8 +43,22 @@ def normalize_design_record(rec: dict) -> dict:
     }
 
 
+def _dedup_key(entry: dict) -> tuple[str, str, str, str]:
+    return (
+        str(entry.get("design_id") or ""),
+        str(entry.get("method") or ""),
+        str(entry.get("sequence_sha256") or ""),
+        str(entry.get("structure_path") or ""),
+    )
+
+
 def append_design_records(run_dir: str | Path, records: list[dict]) -> Path:
-    """Append normalized design records to ``<run_dir>/designs.jsonl``."""
+    """Append normalized design records to ``<run_dir>/designs.jsonl`` (idempotent).
+
+    Skips any record whose ``(design_id, method, sequence_sha256, structure_path)``
+    is already present on disk or earlier in the same batch so repeated status
+    polling of a completed async job never writes duplicate rows.
+    """
     dest = Path(run_dir).expanduser() / "designs.jsonl"
     normalized = [normalize_design_record(r) for r in records if isinstance(r, dict)]
     normalized = [r for r in normalized if r["design_id"] or r["sequence"] or r["structure_path"]]
@@ -52,9 +66,29 @@ def append_design_records(run_dir: str | Path, records: list[dict]) -> Path:
         return dest
     with _LEDGER_LOCK:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("a", encoding="utf-8") as fh:
-            for entry in normalized:
-                fh.write(json.dumps(entry, default=str) + "\n")
+        seen: set[tuple[str, str, str, str]] = set()
+        if dest.is_file():
+            for line in dest.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    existing = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(existing, dict):
+                    seen.add(_dedup_key(existing))
+        to_write: list[dict] = []
+        for entry in normalized:
+            key = _dedup_key(entry)
+            if key in seen:
+                continue
+            seen.add(key)
+            to_write.append(entry)
+        if to_write:
+            with dest.open("a", encoding="utf-8") as fh:
+                for entry in to_write:
+                    fh.write(json.dumps(entry, default=str) + "\n")
     return dest
 
 
@@ -117,7 +151,13 @@ def records_from_tool_result(tool_name: str, result: dict) -> list[dict]:
             for idx, row in enumerate(rows):
                 if not isinstance(row, dict):
                     continue
-                did = str(row.get("design_id") or row.get("id") or row.get("design") or f"{method}_{idx}")
+                struct_path = str(
+                    row.get("structure_path") or row.get("cif") or row.get("pdb") or row.get("protein_pdb") or ""
+                )
+                did = str(
+                    row.get("design_id") or row.get("id") or row.get("design")
+                    or (Path(struct_path).stem if struct_path else f"{method}_{idx}")
+                )
                 metrics = {
                     k: v for k, v in row.items()
                     if k not in ("design_id", "id", "design", "sequence", "seq", "cif", "pdb", "protein_pdb", "structure_path")
@@ -129,7 +169,7 @@ def records_from_tool_result(tool_name: str, result: dict) -> list[dict]:
                     "round": int(row.get("round") or 1),
                     "method": method,
                     "sequence": row.get("sequence") or row.get("seq") or "",
-                    "structure_path": row.get("structure_path") or row.get("cif") or row.get("pdb") or row.get("protein_pdb") or "",
+                    "structure_path": struct_path,
                     "metrics": metrics,
                 })
 

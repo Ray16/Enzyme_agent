@@ -84,10 +84,66 @@ def build_design_spec(
         if type(coarse_samples) is not int or coarse_samples < 1 or coarse_samples > int(n_samples):
             raise ValueError("coarse_samples must be an integer in [1, n_samples]")
         spec["stage_plan"] = {
+            "active_stage": 1,
             "coarse_samples": coarse_samples,
             "confirm_samples": int(n_samples),
         }
     return spec
+
+
+def target_samples_for_job(manifest: dict, job: dict) -> int:
+    """Return the required Boltz-2 diffusion sample count for *job* under ``manifest``.
+
+    When ``stage_plan`` is absent, falls back to ``manifest['n_samples']``.
+    When ``stage_plan`` is present:
+    - Stage 1 (default): all jobs use ``coarse_samples``.
+    - Stage 2 (``active_stage >= 2``): jobs in ``promoted_ids`` (plus WT
+      controls) use ``confirm_samples``, while unpromoted jobs remain satisfied
+      at ``coarse_samples`` (or all jobs use ``confirm_samples`` if
+      ``promoted_ids`` is omitted).
+    """
+    plan = manifest.get("stage_plan")
+    if not isinstance(plan, dict):
+        return int(manifest["n_samples"])
+    coarse = int(plan.get("coarse_samples", manifest["n_samples"]))
+    confirm = int(plan.get("confirm_samples", manifest["n_samples"]))
+    active_stage = int(plan.get("active_stage", 1))
+    if active_stage < 2:
+        return coarse
+    promoted = plan.get("promoted_ids")
+    if promoted is None:
+        return confirm
+    if job.get("id") in set(promoted) or job.get("mutation") == "WT":
+        return confirm
+    return coarse
+
+
+def promote_stage2(
+    manifest_path: str | Path,
+    promoted_ids: list[str] | None = None,
+) -> dict:
+    """Advance a 2-stage saturation manifest from Stage 1 (coarse) to Stage 2 (confirm)."""
+    mp = Path(manifest_path).expanduser().resolve(strict=True)
+    manifest = json.loads(mp.read_text())
+    plan = manifest.get("stage_plan")
+    if not isinstance(plan, dict):
+        raise ValueError(f"{mp}: manifest has no stage_plan configured")
+    plan = dict(plan)
+    plan["active_stage"] = 2
+    if promoted_ids is not None:
+        known = {j["id"] for j in manifest.get("jobs", [])}
+        unknown = sorted(set(promoted_ids) - known)
+        if unknown:
+            raise ValueError(f"Unknown promoted job id(s): {', '.join(unknown[:10])}")
+        plan["promoted_ids"] = sorted(set(promoted_ids))
+    manifest["stage_plan"] = plan
+    manifest["expected_models"] = sum(
+        target_samples_for_job(manifest, j) for j in manifest.get("jobs", [])
+    )
+    tmp = mp.with_name(mp.name + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n")
+    tmp.replace(mp)
+    return manifest
 
 
 def prepare(spec_path, output_dir):
