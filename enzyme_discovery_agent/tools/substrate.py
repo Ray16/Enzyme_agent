@@ -329,22 +329,36 @@ def compute_substrate_properties(smiles: str, name: str = "") -> SubstrateProper
                 _invalid_smiles_cache.add(smiles)
             raise ValueError(f"Invalid SMILES: {smiles}")
 
-    mol_h = Chem.AddHs(mol)
-    try:
-        if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
-            raise ValueError("unspecified structure contains a dummy atom")
-        if AllChem.EmbedMolecule(mol_h, AllChem.ETKDGv3()) != 0:
-            raise ValueError("conformer generation failed")
-        if AllChem.MMFFOptimizeMolecule(mol_h, maxIters=500) != 0:
-            raise ValueError("conformer optimization did not converge")
-        vol = AllChem.ComputeMolVolume(mol_h)
-        volume_method = "3d_conformer"
-    except Exception:
-        vol = mol.GetNumHeavyAtoms() * 10.0
+    # Oversized molecules (e.g., long oligosaccharides / macrocycles) routinely
+    # stall or fail ETKDGv3 3D embedding before falling back to the heavy-atom
+    # estimate. Fast-skip 3D embedding above 75 heavy atoms to avoid multi-second
+    # stalls during family survey / substrate comparison.
+    n_heavy = mol.GetNumHeavyAtoms()
+    if n_heavy > 75:
+        vol = n_heavy * 10.0
         volume_method = "heavy_atom_estimate"
-        logger.warning("3D embedding failed for %s; using volume estimate", smiles)
+        logger.debug("Skipping 3D embedding for oversized molecule (%d heavy atoms); using volume estimate", n_heavy)
+    else:
+        mol_h = Chem.AddHs(mol)
+        try:
+            if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
+                raise ValueError("unspecified structure contains a dummy atom")
+            if AllChem.EmbedMolecule(mol_h, AllChem.ETKDGv3()) != 0:
+                raise ValueError("conformer generation failed")
+            if AllChem.MMFFOptimizeMolecule(mol_h, maxIters=500) != 0:
+                raise ValueError("conformer optimization did not converge")
+            vol = AllChem.ComputeMolVolume(mol_h)
+            volume_method = "3d_conformer"
+        except Exception:
+            vol = n_heavy * 10.0
+            volume_method = "heavy_atom_estimate"
+            logger.warning("3D embedding failed for %s; using volume estimate", smiles)
 
-    ecfp4 = AllChem.GetMorganFingerprintAsBitVect(mol, radius=2, nBits=2048)
+    try:
+        from rdkit.Chem import rdFingerprintGenerator
+        ecfp4 = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048).GetFingerprint(mol)
+    except Exception:
+        ecfp4 = AllChem.GetMorganFingerprintAsBitVect(mol, radius=2, nBits=2048)
 
     # Neutralize before FG detection so ionization state differences
     # (e.g., -NH2 vs -NH3+, -COOH vs -COO-) don't affect group matching.

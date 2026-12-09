@@ -130,6 +130,8 @@ def _subprocess_env(gpus: list[str], run_dir: str | None, use_fast_attention: bo
     """Environment for the DISCO subprocess (pinned GPU, stripped CUDA LD, thread caps)."""
     cache_base = Path(run_dir) if run_dir else Path("/tmp")  # noqa: S108 -- fallback only
     extra = {"TRITON_CACHE_DIR": str(cache_base / ".triton_cache")}
+    if not os.environ.get("HF_HOME"):
+        extra["HF_HOME"] = str(cache_base / ".hf_cache")
     if use_fast_attention and config.DISCO_CUTLASS_PATH:
         extra["CUTLASS_PATH"] = config.DISCO_CUTLASS_PATH
     return _runtime.base_subprocess_env(

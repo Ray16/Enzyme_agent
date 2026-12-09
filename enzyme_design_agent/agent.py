@@ -161,24 +161,36 @@ def _validate_design_handoff(payload: object, path: Path) -> dict:
     return payload
 
 
+def _pose_value_to_path(val) -> str | None:
+    """Extract a filesystem path string from a string or structured ``selected_pose`` dict."""
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    if isinstance(val, dict):
+        for subkey in ("pose_path", "path", "structure_path", "cif", "pdb"):
+            sub = val.get(subkey)
+            if isinstance(sub, str) and sub.strip():
+                return sub.strip()
+    return None
+
+
 def _extract_handoff_scaffold(handoff: dict) -> str | None:
     """Return the primary candidate structure path from a modeling handoff, if present."""
     for cand in handoff.get("reference_candidates") or []:
         if isinstance(cand, dict):
             for key in ("selected_pose", "structure_path"):
-                val = cand.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
+                path = _pose_value_to_path(cand.get(key))
+                if path:
+                    return path
     ref = handoff.get("reference_model")
     if isinstance(ref, dict):
         for key in ("selected_pose", "structure_path"):
-            val = ref.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+            path = _pose_value_to_path(ref.get(key))
+            if path:
+                return path
     for key in ("selected_pose", "scaffold_path"):
-        val = handoff.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        path = _pose_value_to_path(handoff.get(key))
+        if path:
+            return path
     return None
 
 

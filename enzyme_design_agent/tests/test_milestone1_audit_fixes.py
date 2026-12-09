@@ -48,6 +48,15 @@ class TestHandoffIntegrity(unittest.TestCase):
         self.assertIn("reference_candidates", ctx)
         self.assertIn("source_report", ctx)
 
+        from enzyme_design_agent.agent import _extract_handoff_scaffold
+        promoted_style = {
+            "kind": "enzyme_design_request",
+            "reference_candidates": [
+                {"accession": "P1", "selected_pose": {"pose_path": "/tmp/promoted_pose.cif", "iptm": 0.8}}
+            ],
+        }
+        self.assertEqual(_extract_handoff_scaffold(promoted_style), "/tmp/promoted_pose.cif")
+
     def test_run_auto_populates_scaffold_from_handoff(self):
         from enzyme_design_agent.agent import EnzymeDesignAgent
 

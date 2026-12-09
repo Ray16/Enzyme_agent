@@ -268,6 +268,50 @@ class TestPocketControlAndMultiRoundUpgrades(unittest.TestCase):
             self.assertEqual(len(rows_after), 2)
             self.assertEqual({r["design_id"] for r in rows_after}, {"d1", "ap1"})
 
+    def test_worker_batches_yamls_by_target_samples_and_promotes_outputs(self):
+        from enzyme_design_agent.saturation.worker import (
+            _claim_ready_batch,
+            _promote_batch_outputs,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            for d in ("inputs", "claims", "attempts", "results", "msa"):
+                (out / d).mkdir()
+            import hashlib
+            jobs = [
+                {"id": "j1", "mutation": "WT", "sequence": "ASGVT", "sequence_sha256": hashlib.sha256(b"ASGVT").hexdigest()},
+                {"id": "j2", "mutation": "S2T", "sequence": "ATGVT", "sequence_sha256": hashlib.sha256(b"ATGVT").hexdigest()},
+                {"id": "j3", "mutation": "S2C", "sequence": "ACGVT", "sequence_sha256": hashlib.sha256(b"ACGVT").hexdigest()},
+            ]
+            for j in jobs:
+                msa = out / "msa" / f"{j['sequence_sha256']}.csv"
+                msa.write_text(f"key,sequence\n-1,{j['sequence']}\n")
+                (out / "inputs" / f"{j['id']}.yaml").write_text(
+                    json.dumps({"sequences": [{"protein": {"id": "A", "sequence": j["sequence"], "msa": str(msa)}}]})
+                )
+
+            # Stage 2: j1 (WT) and j2 (promoted) need 5 samples; j3 needs 1 sample -> batch groups j1+j2 only
+            manifest = {
+                "n_samples": 5,
+                "stage_plan": {"active_stage": 2, "coarse_samples": 1, "confirm_samples": 5, "promoted_ids": ["j2"]},
+                "jobs": jobs,
+            }
+            claimed, cooldown = _claim_ready_batch(jobs, manifest, out, {"pid": 1}, batch_size=8)
+            self.assertFalse(cooldown)
+            self.assertEqual([c[0]["id"] for c in claimed], ["j1", "j2"])
+            self.assertEqual({c[4] for c in claimed}, {5})
+
+            # Promote batched outputs into canonical per-variant result path
+            batch_out = out / "batch_tmp"
+            pred_src = batch_out / "boltz_results_inputs" / "predictions" / "j1"
+            pred_src.mkdir(parents=True)
+            (pred_src / "j1_model_0.pdb").write_text("ATOM\n")
+            self.assertTrue(_promote_batch_outputs(batch_out, "inputs", "j1", out))
+            self.assertTrue(
+                (out / "results" / "j1" / "boltz_results_j1" / "predictions" / "j1" / "j1_model_0.pdb").is_file()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
