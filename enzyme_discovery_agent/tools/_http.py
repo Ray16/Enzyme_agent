@@ -98,7 +98,6 @@ def _get_session() -> requests.Session:
         retry = Retry(
             total=3,
             backoff_factor=1.0,
-            backoff_max=10.0,
             respect_retry_after_header=False,
             status_forcelist=list(_RETRYABLE_HTTP_CODES),
             allowed_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
