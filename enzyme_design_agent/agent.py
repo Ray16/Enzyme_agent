@@ -36,6 +36,7 @@ from enzyme_core.state_store import atomic_write_text as _atomic_write_text
 from enzyme_discovery_agent.tool_registry import execute_tool, get_tool_info
 
 from .bootstrap import design_tool_names, design_tool_schemas, register_design_tools
+from .ledger import append_design_records, records_from_tool_result
 from .prompts import (
     FINALIZE_PROMPT, REFLECTION_PROMPT, build_state_header, build_system_prompt,
 )
@@ -374,6 +375,9 @@ class EnzymeDesignAgent:
                         self._pending_async_jobs.pop(arg_loc, None)
 
         self._save_artifact(name, args, result, iteration)
+        ledger_recs = records_from_tool_result(name, result)
+        if ledger_recs:
+            append_design_records(self.run_dir, ledger_recs)
         return result
 
     def _save_artifact(self, name: str, args: dict, result: dict, iteration: int) -> None:

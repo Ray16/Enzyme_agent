@@ -833,8 +833,8 @@ def build_validation_handoff(
     return {
         "status": "success",
         "summary": (
-            f"Built ModelingAgent validation task for {res['n_designs']} design(s) "
-            f"at {res['validation_task_path']}."
+            f"Built ModelingAgent validation task for {res['n_candidates']} design(s) "
+            f"at {res['task_path']}."
         ),
         "data": res,
         "suggestions": [
@@ -910,5 +910,130 @@ def score_campaign_groups(
         },
         "suggestions": [
             "Structural proxy scores are geometric heuristics, not experimental activity measurements.",
+        ],
+    }
+
+
+@tool(
+    description=(
+        "Cluster designed variants by sequence identity and/or backbone TM-score to "
+        "prevent mode collapse before final candidate selection. Reads designs.jsonl "
+        "from the current run_dir (or a supplied JSON/JSONL file) and returns diverse "
+        "cluster representatives."
+    ),
+    category="evaluation",
+    parallel_safe=True,
+    injected_params=["run_dir"],
+    params={
+        "ledger_path": {
+            "type": "string",
+            "description": "Optional path to designs.jsonl or a JSON list of design dicts (defaults to <run_dir>/designs.jsonl).",
+            "default": "",
+        },
+        "identity_threshold": {
+            "type": "number",
+            "description": "Sequence-identity clustering threshold in (0, 1] (default 0.85).",
+            "default": 0.85,
+        },
+        "tm_threshold": {
+            "type": "number",
+            "description": "Optional backbone TM-score clustering threshold in (0, 1] (set 0 to skip structural clustering).",
+            "default": 0.0,
+        },
+        "score_key": {
+            "type": "string",
+            "description": "Optional numeric metric key used to pick the best representative per cluster.",
+            "default": "",
+        },
+        "higher_is_better": {
+            "type": "boolean",
+            "description": "Whether higher score_key values are preferred (default true).",
+            "default": True,
+        },
+        "run_dir": {"type": "string", "description": "Agent run directory (injected)."},
+    },
+)
+def cluster_and_select_designs(
+    ledger_path: str = "",
+    identity_threshold: float = 0.85,
+    tm_threshold: float = 0.0,
+    score_key: str = "",
+    higher_is_better: bool = True,
+    run_dir: str | None = None,
+) -> dict:
+    """Deterministically deduplicate and cluster designs by sequence and/or structure."""
+    from ..clustering import cluster_backbones, cluster_sequences
+    from ..ledger import read_design_ledger
+
+    records: list[dict] = []
+    if ledger_path.strip():
+        p = Path(ledger_path).expanduser()
+        if not p.is_file():
+            return {
+                "status": "error",
+                "summary": f"No such design ledger file: {p}",
+                "data": None,
+                "suggestions": ["Provide an existing designs.jsonl or JSON file."],
+            }
+        if p.suffix.lower() == ".jsonl":
+            records = read_design_ledger(p.parent) if p.name == "designs.jsonl" else [
+                json.loads(line) for line in p.read_text().splitlines() if line.strip()
+            ]
+        else:
+            loaded = json.loads(p.read_text())
+            records = loaded if isinstance(loaded, list) else []
+    elif run_dir:
+        records = read_design_ledger(run_dir)
+
+    if not records:
+        return {
+            "status": "error",
+            "summary": "No design records found to cluster.",
+            "data": None,
+            "suggestions": ["Generate or collect designs into designs.jsonl first."],
+        }
+
+    try:
+        seq_res = cluster_sequences(
+            records,
+            identity_threshold=float(identity_threshold),
+            score_key=score_key or None,
+            higher_is_better=bool(higher_is_better),
+        )
+        struct_res = None
+        final_reps = seq_res["representatives"]
+        if tm_threshold and float(tm_threshold) > 0.0:
+            struct_res = cluster_backbones(
+                final_reps,
+                tm_threshold=float(tm_threshold),
+                score_key=score_key or None,
+                higher_is_better=bool(higher_is_better),
+            )
+            if struct_res["representatives"]:
+                final_reps = struct_res["representatives"]
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "summary": f"Design clustering failed: {exc}",
+            "data": None,
+            "suggestions": ["Check thresholds are in (0, 1] and structure paths are valid."],
+        }
+
+    return {
+        "status": "success",
+        "summary": (
+            f"Clustered {len(records)} design(s) into {seq_res['n_clusters']} sequence cluster(s)"
+            + (f" and {struct_res['n_clusters']} structural cluster(s)." if struct_res else ".")
+        ),
+        "data": {
+            "n_input": len(records),
+            "n_sequence_clusters": seq_res["n_clusters"],
+            "n_structural_clusters": struct_res["n_clusters"] if struct_res else None,
+            "sequence_clusters": seq_res["clusters"][:30],
+            "structural_clusters": struct_res["clusters"][:30] if struct_res else None,
+            "designs": final_reps[:30],
+        },
+        "suggestions": [
+            "Carry diverse cluster representatives into holo refolding and expression screening.",
         ],
     }

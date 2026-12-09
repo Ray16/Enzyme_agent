@@ -254,6 +254,25 @@ def build_design_validation_task(
             if cleaned:
                 collected[str(cid)] = cleaned
 
+    # First read the unified designs.jsonl ledger if present.
+    ledger_path = run_dir / "designs.jsonl"
+    if ledger_path.is_file():
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            seq = rec.get("sequence") or rec.get("seq")
+            if isinstance(seq, str) and seq.strip():
+                cid = str(rec.get("design_id") or rec.get("id") or rec.get("name") or "").strip()
+                if cid:
+                    collected.setdefault(cid, "".join(seq.split()).upper())
+
     # Also auto-extract any explicit {id, sequence} entries recorded in saved design artifacts.
     artifacts_dir = run_dir / "artifacts" / "design"
     if artifacts_dir.is_dir():

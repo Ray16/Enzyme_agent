@@ -47,6 +47,8 @@ class Position:
     d_complex: float                     # min distance to the admitted complex
     distances: dict[str, float]          # component id -> min distance
     contacts: tuple[str, ...]            # components within `cutoff`
+    shell: str = "1st"                   # "1st" (<= 4.0 A) | "2nd" (> 4.0 A)
+    sidechain_orientation: str = "unknown"  # "inward" | "outward" | "glycine" | "unknown"
 
     @property
     def membership(self) -> str:
@@ -91,6 +93,8 @@ class Pocket:
                 "resname": p.resname,
                 "wt_aa": p.wt_aa,
                 "d_complex": round(p.d_complex, 3),
+                "shell": p.shell,
+                "sidechain_orientation": p.sidechain_orientation,
                 "membership": p.membership,
                 "n_contacts": len(p.contacts),
             }
@@ -116,20 +120,75 @@ def _select_components(structure: Structure, components: list[str] | None) -> li
     return chosen
 
 
+def _sidechain_orientation(residue, complex_xyz: np.ndarray) -> str:
+    """Classify whether CA->CB points toward ('inward') or away ('outward') from the complex."""
+    if residue.resname == "GLY" or residue.aa1 == "G":
+        return "glycine"
+    if "CA" not in residue.atom_names or "CB" not in residue.atom_names:
+        return "unknown"
+    ca = residue.xyz[residue.atom_names.index("CA")]
+    cb = residue.xyz[residue.atom_names.index("CB")]
+    v_sc = cb - ca
+    # Vector from CA to nearest heavy atom in the complex
+    diffs = complex_xyz - ca
+    nearest = diffs[int(np.argmin(np.sum(diffs * diffs, axis=1)))]
+    norm = float(np.linalg.norm(v_sc) * np.linalg.norm(nearest))
+    if norm <= 1e-8:
+        return "unknown"
+    cos_theta = float(np.dot(v_sc, nearest) / norm)
+    return "inward" if cos_theta > 0.0 else "outward"
+
+
 def admit_complex(
     comps: list[Component],
     link_cutoff: float = 5.0,
     anchor: str | None = None,
+    *,
+    protein_residues: list | None = None,
+    pocket_cutoff: float = 5.0,
 ) -> tuple[list[Component], list[ExcludedComponent], str]:
     """Grow the site outward from an anchor; return (admitted, excluded, anchor_id).
 
     Connectivity rather than a flat distance-to-anchor test, so a metal bridging
-    substrate and cofactor is admitted through whichever it is close to.
+    substrate and cofactor is admitted through whichever it is close to.  When
+    ``anchor`` is ``None``, selects the largest connected cluster (breaking ties
+    by atom count) and, when ``protein_residues`` are provided, also admits
+    co-bound components sharing active-site lining residues within
+    ``pocket_cutoff`` so a large cofactor does not exclude a small substrate
+    > ``link_cutoff`` away in the same pocket.
     """
     if not comps:
         return [], [], ""
     if anchor is None:
-        anchor_c = max(comps, key=lambda c: (c.n_atoms, c.id))
+        # Compute connected components at link_cutoff so a multi-component active site
+        # beats an isolated single molecule; break ties by largest n_atoms, then id.
+        n = len(comps)
+        adj = {i: set() for i in range(n)}
+        for i in range(n):
+            for j in range(i + 1, n):
+                if min_distance(comps[i].xyz, comps[j].xyz) <= link_cutoff:
+                    adj[i].add(j)
+                    adj[j].add(i)
+        visited: set[int] = set()
+        clusters: list[list[int]] = []
+        for i in range(n):
+            if i in visited:
+                continue
+            stack = [i]
+            cl = []
+            while stack:
+                u = stack.pop()
+                if u in visited:
+                    continue
+                visited.add(u)
+                cl.append(u)
+                stack.extend(adj[u] - visited)
+            clusters.append(cl)
+        best_cluster = max(
+            clusters,
+            key=lambda cl: (len(cl), max(comps[idx].n_atoms for idx in cl), max(comps[idx].id for idx in cl)),
+        )
+        anchor_c = max((comps[idx] for idx in best_cluster), key=lambda c: (c.n_atoms, c.id))
     else:
         matches = [c for c in comps if c.id == anchor or c.chain == anchor]
         if not matches:
@@ -151,6 +210,17 @@ def admit_complex(
                 admitted.append(c)
                 pending.remove(c)
                 grew = True
+        # Protein-mediated active-site co-occupancy: admit pending components that
+        # share at least one lining residue (within pocket_cutoff) with the admitted site.
+        if not grew and pending and protein_residues and anchor is None:
+            admitted_union = np.vstack([a.xyz for a in admitted])
+            lining = [r for r in protein_residues if min_distance(r.xyz, admitted_union) <= pocket_cutoff]
+            if lining:
+                for c in list(pending):
+                    if any(min_distance(r.xyz, c.xyz) <= pocket_cutoff for r in lining):
+                        admitted.append(c)
+                        pending.remove(c)
+                        grew = True
 
     excluded = tuple(
         ExcludedComponent(
@@ -196,7 +266,13 @@ def define_pocket(
         )
 
     if require_connected:
-        admitted, excluded, anchor_id = admit_complex(comps, link_cutoff, anchor)
+        prot_res = (
+            [r for r in st.residues if protein_chain is None or r.chain == protein_chain]
+            if st.residues else None
+        )
+        admitted, excluded, anchor_id = admit_complex(
+            comps, link_cutoff, anchor, protein_residues=prot_res, pocket_cutoff=cutoff,
+        )
     else:
         admitted, excluded, anchor_id = comps, [], (anchor or comps[0].id)
 
@@ -210,9 +286,12 @@ def define_pocket(
             continue
         dists = {c.id: min_distance(r.xyz, c.xyz) for c in admitted}
         contacts = tuple(cid for cid in (c.id for c in admitted) if dists[cid] <= cutoff)
+        shell = "1st" if d_complex <= 4.0 else "2nd"
+        orient = _sidechain_orientation(r, union)
         positions.append(
             Position(chain=r.chain, resnum=r.resnum, resname=r.resname, wt_aa=r.aa1,
-                     d_complex=d_complex, distances=dists, contacts=contacts)
+                     d_complex=d_complex, distances=dists, contacts=contacts,
+                     shell=shell, sidechain_orientation=orient)
         )
 
     positions.sort(key=lambda p: (p.chain, p.resnum))

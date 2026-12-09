@@ -21,6 +21,75 @@ def fingerprint(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def build_design_spec(
+    structure_path: str | Path,
+    *,
+    candidate_id: str,
+    selection_evidence,
+    metrics: dict,
+    seed: int = 42,
+    n_samples: int = 1,
+    coarse_samples: int | None = None,
+    protein_chain: str | None = None,
+    components: list[str] | None = None,
+    anchor: str | None = None,
+    cutoff_A: float = 5.0,
+    selection_reason: str = "promoted_from_structural_modeling",
+    assembly_status: str = "monomer",
+    boltz_ligands: list[dict] | None = None,
+    control_positions: list[int] | None = None,
+) -> dict:
+    """Deterministically build a valid ``saturation-1`` spec from a structure file.
+
+    Eliminates LLM transcription of full protein sequences and ``boltz_input``
+    blocks, and optionally configures a 2-stage folding funnel
+    (``coarse_samples -> confirm_samples``).
+    """
+    resolved = Path(structure_path).expanduser().resolve(strict=True)
+    st = load_structure(resolved)
+    chain = protein_chain or (st.protein_chains() or ("",))[0]
+    seq = st.sequence(chain)
+    comp_ids = list(components) if components is not None else [c.id for c in st.components]
+    if not comp_ids:
+        raise ValueError(f"{resolved}: no non-polymer components found")
+    if anchor is None:
+        pk = define_pocket(st, cutoff=cutoff_A, components=comp_ids, protein_chain=chain)
+        anchor = pk.anchor
+    boltz_seqs: list[dict] = [{"protein": {"id": chain, "sequence": seq}}]
+    for lig in (boltz_ligands or []):
+        boltz_seqs.append({"ligand": dict(lig)})
+    cand: dict = {
+        "id": candidate_id,
+        "sequence": seq,
+        "structure_path": str(resolved),
+        "protein_chain": chain,
+        "components": comp_ids,
+        "anchor": anchor,
+        "selection_reason": selection_reason,
+        "assembly_status": assembly_status,
+        "boltz_input": {"version": 1, "sequences": boltz_seqs},
+    }
+    if control_positions:
+        cand["control_positions"] = [int(p) for p in control_positions]
+    spec: dict = {
+        "schema_version": "saturation-1",
+        "selection_evidence": selection_evidence,
+        "metrics": metrics,
+        "n_samples": int(n_samples),
+        "seed": int(seed),
+        "cutoff_A": float(cutoff_A),
+        "candidates": [cand],
+    }
+    if coarse_samples is not None:
+        if type(coarse_samples) is not int or coarse_samples < 1 or coarse_samples > int(n_samples):
+            raise ValueError("coarse_samples must be an integer in [1, n_samples]")
+        spec["stage_plan"] = {
+            "coarse_samples": coarse_samples,
+            "confirm_samples": int(n_samples),
+        }
+    return spec
+
+
 def prepare(spec_path, output_dir):
     spec_path = Path(spec_path).resolve()
     spec = json.loads(spec_path.read_text())
@@ -77,8 +146,9 @@ def prepare(spec_path, output_dir):
                 min_contact_poses=interface.get('min_contact_poses', 1))
         if not rows:
             raise ValueError(f'{label}: no positions satisfy the contact rule')
+        ctrl_pos = set(c.get('control_positions', [])) if c.get('control_positions') else None
         variants = build_variants(seq, [(r['resnum'],r['wt_aa']) for r in rows],
-                                  label=label, modes=('holo',))
+                                  label=label, modes=('holo',), control_positions=ctrl_pos)
         validated.append((c, pocket, rows, variants))
     out.mkdir(parents=True, exist_ok=True)
     all_variants, records, jobs, hashes = [], [], [], {}

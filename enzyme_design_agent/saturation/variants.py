@@ -32,8 +32,8 @@ WT_MUTATION = "WT"
 class Variant:
     id: str
     label: str
-    kind: str                            # "wt" | "single"
-    mutation: str                        # "S190T", or "WT"
+    kind: str                            # "wt" | "single" | "multi"
+    mutation: str                        # "S190T", "S190T+V201I", or "WT"
     resnum: int | None
     wt_aa: str
     mut_aa: str
@@ -41,10 +41,23 @@ class Variant:
     annotation: str = ""
     #: mode -> whether this (variant, mode) still needs to be run
     needs: dict[str, bool] = field(default_factory=dict)
+    parent_id: str = ""
+    round: int = 1
+    n_mut: int | None = None
 
     @property
     def needed_modes(self) -> tuple[str, ...]:
         return tuple(m for m, need in self.needs.items() if need)
+
+    @property
+    def mutation_count(self) -> int:
+        if self.n_mut is not None:
+            return self.n_mut
+        if self.kind == "wt":
+            return 0
+        if "+" in self.mutation:
+            return len(self.mutation.split("+"))
+        return 1
 
 
 def mutate(seq: str, resnum: int, wt_aa: str, mut_aa: str) -> str:
@@ -67,6 +80,11 @@ def mutate(seq: str, resnum: int, wt_aa: str, mut_aa: str) -> str:
     return seq[:i] + mut_aa + seq[i + 1:]
 
 
+def _knockout_targets(wt_aa: str) -> tuple[str, ...]:
+    """Default 1-2 targeted knockout substitutions for a catalytic control position."""
+    return ("G",) if wt_aa == "A" else ("A",)
+
+
 def build_variants(
     seq: str,
     positions,
@@ -77,6 +95,9 @@ def build_variants(
     dedup: bool = False,
     annotate=None,
     include_wt: bool = True,
+    control_positions: set[int] | dict[int, tuple[str, ...]] | None = None,
+    parent_id: str = "",
+    round_num: int = 1,
 ) -> list[Variant]:
     """Every single substitution at every position.
 
@@ -111,15 +132,29 @@ def build_variants(
         return {m: not (dedup and (vid, m) in existing) for m in modes}
 
     out: list[Variant] = []
+    wt_id = f"{label}_{WT_MUTATION}" if label else WT_MUTATION
+    eff_parent = parent_id or wt_id
     if include_wt:
-        wid = f"{label}_{WT_MUTATION}" if label else WT_MUTATION
-        out.append(Variant(id=wid, label=label, kind="wt", mutation=WT_MUTATION,
+        out.append(Variant(id=wt_id, label=label, kind="wt", mutation=WT_MUTATION,
                            resnum=None, wt_aa="", mut_aa="", seq=seq,
-                           annotation="", needs=_needs(wid)))
+                           annotation="", needs=_needs(wt_id),
+                           parent_id=parent_id, round=round_num, n_mut=0))
+
+    ctrl_map: dict[int, tuple[str, ...]] = {}
+    if isinstance(control_positions, dict):
+        ctrl_map = {int(k): tuple(v) for k, v in control_positions.items()}
+    elif control_positions is not None:
+        ctrl_map = {int(k): () for k in control_positions}
 
     for resnum, wt_aa in pairs:
         ann = annotate(resnum, wt_aa) if annotate else ""
-        for mut_aa in alphabet:
+        if resnum in ctrl_map:
+            targets = ctrl_map[resnum] or _knockout_targets(wt_aa)
+            if not ann:
+                ann = "catalytic_knockout_control"
+        else:
+            targets = alphabet
+        for mut_aa in targets:
             if mut_aa == wt_aa:
                 continue
             mutation = f"{wt_aa}{resnum}{mut_aa}"
@@ -127,8 +162,54 @@ def build_variants(
             out.append(Variant(id=vid, label=label, kind="single", mutation=mutation,
                                resnum=resnum, wt_aa=wt_aa, mut_aa=mut_aa,
                                seq=mutate(seq, resnum, wt_aa, mut_aa),
-                               annotation=ann, needs=_needs(vid)))
+                               annotation=ann, needs=_needs(vid),
+                               parent_id=eff_parent, round=round_num, n_mut=1))
 
+    _check_unique(out)
+    return out
+
+
+def build_combinatorial_variants(
+    wt_seq: str,
+    mutation_sets: list[list[tuple[int, str, str]]],
+    *,
+    label: str = "",
+    parent_id: str = "",
+    round_num: int = 2,
+    modes: tuple[str, ...] = (),
+    annotation: str = "",
+) -> list[Variant]:
+    """Build multi-mutation (Round-2+) combinatorial variants with lineage tracking.
+
+    Each element of ``mutation_sets`` is a list of ``(resnum, wt_aa, mut_aa)``
+    tuples applied jointly to ``wt_seq`` with full wild-type verification.
+    """
+    out: list[Variant] = []
+    for muts in mutation_sets:
+        if not muts:
+            raise ValueError("Each combinatorial mutation set must be non-empty")
+        seen_pos: set[int] = set()
+        seq = wt_seq
+        tags: list[str] = []
+        for resnum, wt_aa, mut_aa in sorted(muts, key=lambda x: int(x[0])):
+            rn = int(resnum)
+            if rn in seen_pos:
+                raise ValueError(f"Duplicate position {rn} in combinatorial mutation set")
+            seen_pos.add(rn)
+            seq = mutate(seq, rn, wt_aa, mut_aa)
+            tags.append(f"{wt_aa}{rn}{mut_aa}")
+        mut_str = "+".join(tags)
+        vid = f"{label}_{mut_str}" if label else mut_str
+        kind = "single" if len(tags) == 1 else "multi"
+        out.append(Variant(
+            id=vid, label=label, kind=kind, mutation=mut_str,
+            resnum=int(muts[0][0]) if len(muts) == 1 else None,
+            wt_aa=muts[0][1] if len(muts) == 1 else "",
+            mut_aa=muts[0][2] if len(muts) == 1 else "",
+            seq=seq, annotation=annotation,
+            needs={m: True for m in modes},
+            parent_id=parent_id, round=round_num, n_mut=len(tags),
+        ))
     _check_unique(out)
     return out
 
@@ -154,7 +235,7 @@ def _check_unique(variants: list[Variant]) -> None:
 
 VARIANT_FIELDS = (
     "id", "label", "kind", "mutation", "resnum", "wt_aa", "mut_aa",
-    "annotation", "n_mut", "seq",
+    "annotation", "n_mut", "parent_id", "round", "seq",
 )
 
 
@@ -171,7 +252,8 @@ def write_variants_tsv(variants: list[Variant], path: str | Path,
                 "id": v.id, "label": v.label, "kind": v.kind, "mutation": v.mutation,
                 "resnum": v.resnum if v.resnum is not None else "",
                 "wt_aa": v.wt_aa, "mut_aa": v.mut_aa, "annotation": v.annotation,
-                "n_mut": 0 if v.kind == "wt" else 1, "seq": v.seq,
+                "n_mut": v.mutation_count, "parent_id": v.parent_id, "round": v.round,
+                "seq": v.seq,
             }
             for m in modes:
                 row[f"need_{m}"] = int(bool(v.needs.get(m, True)))
