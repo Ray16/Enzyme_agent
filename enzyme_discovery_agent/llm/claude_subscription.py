@@ -158,9 +158,10 @@ def _parse_output(stdout: str, allowed_names: set[str], model: str, *, defer_too
     if result is None or usage is None:
         raise ClaudeTransportError("Claude Code returned no complete usage record", usage)
     models = result.get("modelUsage") or {}
-    if (not isinstance(models, dict) or not models or any(
-            key != model or not isinstance(value, dict) or value.get("provider") != "firstParty"
-            for key, value in models.items())):
+    if (not isinstance(models, dict) or not models
+            or model not in models
+            or any(not isinstance(value, dict) or value.get("provider") != "firstParty"
+                   for value in models.values())):
         raise ClaudeTransportError("Claude Code did not confirm the requested first-party model", usage)
     blocks = []
     for event in events:
