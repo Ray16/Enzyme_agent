@@ -64,7 +64,7 @@ def main():
                                 help="Open PubChem Sketch to draw a molecule")
 
     parser.add_argument("--model", type=str, default=None,
-                        help="Default Claude Code Sonnet 5.5; argo:<id>, gemini:<id>, groq:<id>, or claude-code:<id> selects a backend")
+                        help="Default Claude Code Sonnet 5.6; argo:<id>, gemini:<id>, groq:<id>, or claude-code:<id> selects a backend")
     parser.add_argument("--output-dir", type=str, default=None, help="Base directory for run outputs")
     parser.add_argument("--max-iterations", type=int, default=config.MAX_ITERATIONS,
                         help="Legacy turn-planning hint; discovery continues beyond this count")

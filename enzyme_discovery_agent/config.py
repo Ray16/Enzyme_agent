@@ -99,7 +99,7 @@ GROQ_TOKENS_PER_MINUTE = int(os.environ.get("GROQ_TOKENS_PER_MINUTE", "8000"))
 GROQ_REQUESTS_PER_DAY = int(os.environ.get("GROQ_REQUESTS_PER_DAY", "1000"))
 GROQ_TOKENS_PER_DAY = int(os.environ.get("GROQ_TOKENS_PER_DAY", "200000"))
 GROQ_MAX_COMPLETION_TOKENS = int(os.environ.get("GROQ_MAX_COMPLETION_TOKENS", "4096"))
-DEFAULT_MODEL = os.environ.get("ENZYME_AGENT_MODEL") or "claude-code:claude-sonnet-5-5"
+DEFAULT_MODEL = os.environ.get("ENZYME_AGENT_MODEL") or "claude-code:claude-sonnet-5-6"
 # Discovery can run in two modes. DIRECT mode (ENZYME_AGENT_ADAPTIVE_REASONING=0)
 # drops the per-action plan->interpret->conclude deliberation ceremony that is the
 # source of repeated control calls; the self-improving

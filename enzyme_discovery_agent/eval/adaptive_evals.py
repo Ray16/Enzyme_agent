@@ -157,7 +157,7 @@ def run(output, model, token_budget=60000):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--model', default='claude-code:claude-sonnet-5-5')
+    parser.add_argument('--model', default='claude-code:claude-sonnet-5-6')
     parser.add_argument('--token-budget', type=int, default=60000)
     args = parser.parse_args()
     report = run(args.output, args.model, args.token_budget)
