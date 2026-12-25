@@ -125,6 +125,37 @@ class TestMilestone1SignalAndRecall(unittest.TestCase):
         self.assertFalse(any("BOND TYPE MISMATCH" in w for w in warnings))
         self.assertIn("isomerization", DIRECTIONS)
 
+    def test_redox_and_transamination_bond_canonicalization(self):
+        from enzyme_discovery_agent.chemistry.reactions import (
+            check_bond_type_mismatch,
+            classify_reaction_chemistry,
+        )
+
+        # Aldehyde/alcohol redox target should match both EC 1.1 (C-OH) and EC 1.2 (C=O)
+        target_redox = {
+            "direction": "redox",
+            "bond_types": ["C=O reduction (aldehyde to primary alcohol)"],
+        }
+        for ec in ("1.1.1.1", "1.1.1.2", "1.2.1.3"):
+            enz = classify_reaction_chemistry([ec], [])
+            w = check_bond_type_mismatch(enz, target_redox)
+            self.assertFalse(any("BOND TYPE MISMATCH" in x for x in w), f"False mismatch for EC {ec}: {w}")
+
+        # Amine oxidative deamination / transamination target should match EC 1.4 and EC 2.6
+        target_amine = {
+            "direction": "redox",
+            "bond_types": ["C-N (primary aliphatic amine) cleavage", "C=O (aldehyde) formation"],
+        }
+        for ec in ("1.4.3.10", "1.4.3.21", "1.4.1.24", "2.6.1.18"):
+            enz = classify_reaction_chemistry([ec], [])
+            w = check_bond_type_mismatch(enz, target_amine)
+            self.assertFalse(any("BOND TYPE MISMATCH" in x for x in w), f"False mismatch for EC {ec}: {w}")
+
+        # Genuinely wrong bond type (glycosidic hydrolase) still flags mismatch
+        enz_bad = classify_reaction_chemistry(["3.2.1.1"], [])
+        w_bad = check_bond_type_mismatch(enz_bad, target_redox)
+        self.assertTrue(any("BOND TYPE MISMATCH" in x for x in w_bad))
+
     def test_fetch_uniprot_light_includes_cc_function(self):
         from enzyme_discovery_agent.tools.reasoning import _fetch_uniprot_entry_light
 

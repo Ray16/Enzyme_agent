@@ -561,9 +561,26 @@ def extract_target_bond_type(target_reaction_type: str) -> dict:
         ("c-n bond", ("C-N",)),
         ("c-o bond", ("C-O",)),
         ("c-s bond", ("C-S",)),
+        ("c-oh", ("C-OH",)),
+        ("c=o", ("C=O",)),
+        ("c-h", ("C-H",)),
+        ("c-n", ("C-N",)),
+        ("c-c", ("C-C",)),
+        ("c-o", ("C-O",)),
+        ("c-s", ("C-S",)),
+        ("alcohol", ("C-OH",)),
+        ("aldehyde", ("C=O",)),
+        ("ketone", ("C=O",)),
+        ("carbonyl", ("C=O",)),
+        ("deamination", ("C-N",)),
+        ("transamination", ("C-N",)),
+        ("aminotransferase", ("C-N",)),
+        ("transaminase", ("C-N",)),
+        ("amine oxidase", ("C-N",)),
+        ("amine dehydrogenase", ("C-N",)),
     ]
     for keyword, bond_types in bond_keywords:
-        if re.search(r"(?<![a-z])(?:poly)?" + re.escape(keyword) + r"(?![a-z])", target_lower):
+        if re.search(r"(?<![a-z0-9])(?:poly)?" + re.escape(keyword) + r"(?![a-z0-9])", target_lower):
             target_bonds.update(bond_types)
 
     _DIRECTION_KEYWORDS = {
@@ -678,7 +695,7 @@ def canonical_bond_types(values) -> set[str]:
     for value in values or []:
         if not value:continue
         text=str(value).strip().translate(str.maketrans({'–':'-','—':'-','−':'-'}))
-        if re.fullmatch(r'[cnosp]-[cnosp]',text,re.I):
+        if re.fullmatch(r'[cnosp][-=][cnosp]h?',text,re.I):
             tokens.add(text.upper());continue
         mapped=extract_target_bond_type(text).get('bond_types') or []
         tokens.update(mapped or [text.lower()])
@@ -713,6 +730,14 @@ def check_bond_type_mismatch(
         expanded_target |= {"phosphoester", "phosphodiester"}
     if "phosphoester" in expanded_enzyme or "phosphodiester" in expanded_enzyme:
         expanded_enzyme |= {"phosphoester", "phosphodiester"}
+    if "C=O" in expanded_target or "C-OH" in expanded_target:
+        expanded_target |= {"C=O", "C-OH"}
+    if "C=O" in expanded_enzyme or "C-OH" in expanded_enzyme:
+        expanded_enzyme |= {"C=O", "C-OH"}
+    if "amino" in expanded_target or "C-N" in expanded_target:
+        expanded_target |= {"amino", "C-N"}
+    if "amino" in expanded_enzyme or "C-N" in expanded_enzyme:
+        expanded_enzyme |= {"amino", "C-N"}
 
     if not (expanded_enzyme & expanded_target):
         enzyme_str = ", ".join(sorted(enzyme_bonds))
